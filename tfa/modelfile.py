@@ -127,11 +127,13 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
         elif directive in {"TRAIN", "DATA"}:
             if not rest:
                 raise ModelfileError(f"line {number}: {directive} needs a path or URL")
-            path = Path(rest)
-            if not path.is_absolute() and "://" not in rest:
-                candidate = (base_dir / path).expanduser()
-                path = candidate
-            model.train = str(path)
+            if "://" in rest:
+                model.train = rest
+            else:
+                path = Path(rest).expanduser()
+                if not path.is_absolute():
+                    path = (base_dir / path).expanduser()
+                model.train = str(path.resolve())
         elif directive == "FILL":
             if rest not in {"interpolate", "ffill", "drop", "zero", "none"}:
                 raise ModelfileError(

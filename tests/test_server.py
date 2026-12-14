@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from tfa.client import Client, ClientError
+from tfa.server import make_server
+from tfa.store import ModelStore
+
+
+@pytest.fixture
+def live_server(tmp_path: Path):
+    store = ModelStore(tmp_path / "models")
+    server = make_server("127.0.0.1", 0, store=store)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        yield server, store, f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_root_version_tags_and_catalog(live_server):
+    _server, _store, url = live_server
+    client = Client(url)
+    assert client.health()["status"] == "running"
+    assert "version" in client.version()
+    assert client.tags() == []
+    models = client.catalog()
+    assert len(models) >= 70
+    assert any(model["id"] == "theta" and model["runnable"] for model in models)
+    search = client.catalog("chronos")
+    assert search and all("chronos" in model["id"].lower() for model in search)
+    native = client.catalog(backend="builtin")
+    assert all(model["backend"] == "builtin" for model in native)
+
+
+def test_pull_and_tags(live_server):
+    _server, _store, url = live_server
+    client = Client(url)
+    events = list(client.pull("theta"))
+    assert any(event.get("success") for event in events)
+    tags = client.tags()
+    assert tags[0]["name"] == "theta:latest"
+    assert tags[0]["details"]["backend"] == "builtin"
+    assert "size" in tags[0]
+
+
+def test_forecast_from_file_and_values(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    result = client.forecast("theta", str(csv_path), horizon=5, evaluate=True)
+    assert len(result["values"]) == 5
+    assert result["target"] == "sales"
+    assert result["metrics"]["mase"] > 0
+    inline = client.forecast("naive", {"values": [1, 2, 3, 4, 5, 6]}, horizon=2, evaluate=False)
+    assert inline["values"] == [6.0, 6.0]
+    assert inline["metrics"] == {}
+
+
+def test_train_show_copy_delete(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    trained = client.train("holt_winters", str(csv_path), horizon=6, holdout=0.2)
+    assert trained["target"] == "sales"
+    assert trained["metrics"]["holdout"] == 19
+    assert trained["model"] == "holt_winters:latest"
+    info = client.show("holt_winters")
+    assert info["manifest"]["engine"] == "holt_winters"
+    assert info["engine"]["fitted"] is True
+    copied = client.copy("holt_winters", "copy")
+    assert copied["model"] == "copy:latest"
+    assert client.show("copy")["manifest"]["name"] == "copy:latest"
+    deleted = client.delete("copy")
+    assert deleted["model"] == "copy:latest"
+    with pytest.raises(ClientError):
+        client.show("copy")
+    with pytest.raises(ClientError):
+        client.delete("copy")
+
+
+def test_create_stream(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    modelfile = f"FROM theta\nHORIZON 3\nTARGET sales\nTRAIN {csv_path}\n"
+    events = list(client.create("recipe", modelfile, train=True))
+    assert any(event.get("success") for event in events)
+    info = client.show("recipe")
+    assert info["manifest"]["state_file"] == "weights.npz"
+    forecast = client.forecast("recipe", str(csv_path), horizon=3)
+    assert len(forecast["values"]) == 3
+
+
+def test_inspect(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    info = client.inspect(str(csv_path))
+    assert info["rows"] == 96
+    assert info["targets"] == ["sales"]
+    assert info["head"]
+
+
+def test_live_stream_with_feedback_and_training(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    path = tmp_path / "live.csv"
+    base = pd.Timestamp("2026-01-01")
+    rows = ["timestamp,sales"]
+    for i in range(48):
+        rows.append(f"{base + pd.Timedelta(hours=i):%Y-%m-%d %H:%M:%S},{100 + i * 0.5:.3f}")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    def append_later():
+        time.sleep(0.6)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{base + pd.Timedelta(hours=48):%Y-%m-%d %H:%M:%S},124.0\n")
+            handle.write(f"{base + pd.Timedelta(hours=49):%Y-%m-%d %H:%M:%S},125.5\n")
+
+    threading.Thread(target=append_later, daemon=True).start()
+    events = list(
+        client.live(
+            "theta",
+            str(path),
+            horizon=3,
+            interval=0.2,
+            max_updates=1,
+            retrain=True,
+            save=False,
+        )
+    )
+    kinds = [event.get("event") for event in events]
+    assert "forecast" in kinds
+    assert "feedback" in kinds
+    assert "training" in kinds
+    assert "trained" in kinds
+    assert kinds[-1] == "stopped"
+    forecast_events = [event for event in events if event.get("event") == "forecast"]
+    assert any(event.get("reason") == "update" for event in forecast_events)
+    feedback = next(event for event in events if event.get("event") == "feedback")
+    assert feedback["scored"] >= 1
+    assert feedback["metrics"]["n"] >= 1
+
+
+def test_ps_during_live_session(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    path = tmp_path / "live.csv"
+    rows = ["timestamp,sales"] + [f"2026-01-01 {i:02d}:00:00,{100 + i:.2f}" for i in range(30)]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    events: list[dict] = []
+    finished = threading.Event()
+
+    def consume():
+        try:
+            for event in client.live(
+                "naive", str(path), horizon=2, interval=0.2, max_updates=1, retrain=False
+            ):
+                events.append(event)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    sessions = []
+    while time.time() < deadline:
+        sessions = client.ps()
+        if sessions:
+            break
+        time.sleep(0.05)
+    assert sessions
+    assert sessions[0]["mode"] == "live"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("2026-01-02 06:00:00,131.0\n")
+    assert finished.wait(timeout=10)
+    thread.join(timeout=2)
+    assert events
+
+
+def test_error_responses(live_server):
+    _server, _store, url = live_server
+    client = Client(url)
+    with pytest.raises(ClientError):
+        client.show("missing")
+    with pytest.raises(ClientError):
+        client.forecast("nope-not-real", {"values": [1, 2, 3]})
+    with pytest.raises(ClientError):
+        client._request("GET", "/api/does-not-exist")
+    with pytest.raises(ClientError):
+        client._request("POST", "/api/show", {})
+
+
+def test_invalid_json_body(live_server):
+    _server, _store, url = live_server
+    request = urllib.request.Request(
+        url + "/api/forecast",
+        data=b"{not-json",
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 400
+
+
+def test_options_and_404(live_server):
+    _server, _store, url = live_server
+    request = urllib.request.Request(url + "/", method="OPTIONS")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 204
+    request = urllib.request.Request(url + "/nope")
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 404
+
+
+def test_duplicate_server_create(live_server):
+    _server, store, url = live_server
+    store.create("dupe", "theta")
+    client = Client(url)
+    with pytest.raises(ClientError):
+        list(client.create("dupe", "FROM theta\n", train=False))

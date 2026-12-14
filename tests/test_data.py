@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tfa import data as data_module
+from tfa.data import DataError, SeriesData, infer_freq, load_data, normalize_freq
+
+
+def test_csv_autodetect(csv_path: Path):
+    series = load_data(csv_path)
+    assert series.targets == ["sales"]
+    assert series.time_col == "date"
+    assert series.freq == "MS"
+    assert series.n == 96
+    assert isinstance(series.index, pd.DatetimeIndex)
+    assert series.frame.index.is_monotonic_increasing
+    assert series.values().shape == (96,)
+
+
+def test_explicit_and_multiple_targets(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=10, freq="D"),
+            "sales": np.arange(10.0),
+            "orders": np.arange(10.0) * 2,
+            "name": [f"x{i}" for i in range(10)],
+        }
+    )
+    path = tmp_path / "multi.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path, target="sales,orders")
+    assert series.targets == ["sales", "orders"]
+    assert set(series.frame.columns) == {"sales", "orders"}
+    assert series.values("orders")[2] == pytest.approx(4.0)
+
+
+def test_target_all(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=8, freq="D"),
+            "a": np.arange(8.0),
+            "b": np.arange(8.0) + 10,
+            "label": ["x"] * 8,
+        }
+    )
+    path = tmp_path / "all.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path, target="all")
+    assert series.targets == ["a", "b"]
+
+
+def test_target_prefers_value_names_and_skips_id(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=12, freq="D"),
+            "id": np.arange(1, 13),
+            "noise": np.arange(12) * 3.0,
+            "sales": np.arange(12) + 100,
+        }
+    )
+    path = tmp_path / "preferred.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path)
+    assert series.targets == ["sales"]
+
+
+def test_integer_index_when_no_timestamp():
+    series = load_data([1, 2, 3, 4, 5])
+    assert series.freq is None
+    assert series.time_col is None
+    assert series.targets == ["value"]
+    assert isinstance(series.index, pd.RangeIndex)
+    assert list(series.future_index(3)) == [5, 6, 7]
+
+
+def test_json_records(tmp_path: Path):
+    path = tmp_path / "series.json"
+    path.write_text(
+        json.dumps(
+            [
+                {"timestamp": "2024-01-01T00:00:00", "value": 1.0},
+                {"timestamp": "2024-01-01T01:00:00", "value": 2.0},
+                {"timestamp": "2024-01-01T02:00:00", "value": 3.0},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    series = load_data(path)
+    assert series.targets == ["value"]
+    assert series.freq == "h"
+    assert series.values().tolist() == [1.0, 2.0, 3.0]
+
+
+def test_json_columns(tmp_path: Path):
+    path = tmp_path / "columns.json"
+    path.write_text(
+        json.dumps(
+            {
+                "ds": ["2024-01-01", "2024-01-02", "2024-01-03"],
+                "y": [4, 5, 6],
+                "volume": [10, 20, 30],
+            }
+        ),
+        encoding="utf-8",
+    )
+    series = load_data(path, target="y")
+    assert series.targets == ["y"]
+    assert series.time_col == "ds"
+    assert series.freq == "D"
+
+
+def test_jsonl(tmp_path: Path):
+    path = tmp_path / "series.jsonl"
+    path.write_text(
+        "\n".join(json.dumps({"ts": f"2024-01-0{i + 1}", "y": i}) for i in range(5)),
+        encoding="utf-8",
+    )
+    series = load_data(path)
+    assert series.n == 5
+    assert series.targets == ["y"]
+
+
+def test_inline_csv_and_stdin(monkeypatch):
+    text = "date,sales\n2024-01-01,1\n2024-01-02,2\n2024-01-03,3"
+    inline = load_data(text)
+    assert inline.n == 3
+    monkeypatch.setattr("sys.stdin", io.StringIO(text))
+    piped = load_data("-")
+    assert piped.n == 3
+    assert piped.source == "stdin"
+
+
+def test_values_payload():
+    series = load_data(
+        values=[10, 11, 12, 13],
+        timestamps=["2024-01-01 00:00", "2024-01-01 01:00", "2024-01-01 02:00", "2024-01-01 03:00"],
+        freq="h",
+    )
+    assert series.targets == ["value"]
+    assert series.freq == "h"
+    assert len(series) == 4
+
+
+def test_epoch_timestamps():
+    frame = pd.DataFrame(
+        {
+            "ts": [1_700_000_000 + i * 3600 for i in range(6)],
+            "value": np.arange(6.0),
+        }
+    )
+    series = load_data(frame)
+    assert isinstance(series.index, pd.DatetimeIndex)
+    assert series.index[1] - series.index[0] == pd.Timedelta(hours=1)
+    assert series.freq == "h"
+
+
+def test_missing_policies(tmp_path: Path):
+    base = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=10, freq="D"),
+            "sales": [1, 2, np.nan, 4, np.nan, 6, 7, 8, 9, 10],
+        }
+    )
+    path = tmp_path / "missing.csv"
+    base.to_csv(path, index=False)
+
+    interpolated = load_data(path)
+    assert not interpolated.frame.isna().any().any()
+    assert interpolated.frame["sales"].iloc[2] == pytest.approx(3.0)
+    assert interpolated.warnings
+
+    forwarded = load_data(path, fill="ffill")
+    assert forwarded.frame["sales"].iloc[2] == pytest.approx(2.0)
+    assert forwarded.frame["sales"].iloc[4] == pytest.approx(4.0)
+
+    zeroed = load_data(path, fill="zero")
+    assert zeroed.frame["sales"].iloc[2] == pytest.approx(0.0)
+
+    dropped = load_data(path, fill="drop")
+    assert dropped.n == 8
+
+    untouched = load_data(path, fill="none")
+    assert untouched.frame.isna().any().any()
+
+
+def test_duplicate_timestamps_keep_last(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": ["2024-01-01", "2024-01-01", "2024-01-02"],
+            "sales": [1, 9, 3],
+        }
+    )
+    path = tmp_path / "dupes.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path)
+    assert series.n == 2
+    assert series.frame["sales"].iloc[0] == 9
+    assert any("duplicate" in warning for warning in series.warnings)
+
+
+def test_irregular_sampling_warning():
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-04", "2024-01-08"]),
+            "value": [1, 2, 3, 4],
+        }
+    )
+    series = load_data(frame)
+    assert any("irregular" in warning for warning in series.warnings)
+
+
+def test_frequency_inference():
+    assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="min")) == "min"
+    assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="h")) == "h"
+    assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="D")) == "D"
+    assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="MS")) == "MS"
+    assert infer_freq(pd.date_range("2024-01-31", periods=10, freq="ME")) == "ME"
+    assert infer_freq(pd.RangeIndex(5)) is None
+    assert normalize_freq("H") == "h"
+    assert normalize_freq("M") == "ME"
+    with pytest.raises(DataError):
+        normalize_freq("definitely-not-a-freq")
+
+
+def test_future_index_datetime_and_resample(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=10, freq="D"),
+            "value": np.arange(10.0),
+        }
+    )
+    path = tmp_path / "resample.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path, freq="W", resample=True)
+    assert series.freq == "W-SUN"
+    assert series.n < 10
+    future = series.future_index(3)
+    assert len(future) == 3
+    assert all(future > series.index[-1])
+
+
+def test_constant_target_warning():
+    series = load_data(pd.DataFrame({"date": pd.date_range("2024-01-01", periods=5), "y": 7}))
+    assert any("constant" in warning for warning in series.warnings)
+
+
+def test_source_type_and_summary(csv_path: Path):
+    series = load_data(csv_path)
+    summary = series.summary()
+    assert summary["rows"] == 96
+    assert summary["targets"] == ["sales"]
+    assert "str" not in summary
+    assert summary["source_type"] == "csv"
+
+
+def test_dataframe_and_series_inputs():
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=6, freq="D"),
+            "y": np.arange(6.0),
+        }
+    )
+    assert load_data(frame).n == 6
+    assert load_data(frame["y"]).targets == ["y"]
+
+
+def test_url_csv_and_json(monkeypatch):
+    csv_bytes = b"date,sales\n2024-01-01,1\n2024-01-02,2\n2024-01-03,3\n"
+
+    def fake_download(url: str):
+        if url.endswith(".json"):
+            return json.dumps([{"date": "2024-01-01", "y": 1}]).encode(), "application/json"
+        return csv_bytes, "text/csv"
+
+    monkeypatch.setattr(data_module, "_download", fake_download)
+    csv_series = load_data("https://example.com/sales.csv")
+    assert csv_series.n == 3
+    assert csv_series.source == "https://example.com/sales.csv"
+    json_series = load_data("https://example.com/sales.json")
+    assert json_series.n == 1
+    assert json_series.targets == ["y"]
+
+
+def test_parquet_missing_extra(tmp_path: Path, monkeypatch):
+    path = tmp_path / "x.parquet"
+    path.write_bytes(b"not-parquet")
+    monkeypatch.setattr(
+        pd, "read_parquet", lambda *a, **k: (_ for _ in ()).throw(ImportError("missing"))
+    )
+    with pytest.raises(DataError, match="pyarrow"):
+        load_data(path)
+
+
+@pytest.mark.parametrize(
+    "payload,message",
+    [
+        ({"csv": ""}, "empty"),
+        ({}, "no rows"),
+        ({"csv": "a,b\nx,y\n"}, "numeric"),
+    ],
+)
+def test_invalid_payloads(payload, message):
+    with pytest.raises(DataError, match=message):
+        load_data(payload)
+
+
+def test_invalid_arguments(csv_path: Path):
+    with pytest.raises(DataError, match="no data source"):
+        load_data(None)
+    with pytest.raises(DataError, match="not found"):
+        load_data("/tmp/definitely-not-here-123.csv")
+    with pytest.raises(DataError, match="not found"):
+        load_data(csv_path, target="nope")
+    with pytest.raises(DataError, match="fill"):
+        load_data(csv_path, fill="magic")
+    with pytest.raises(DataError, match="frequency"):
+        load_data(csv_path, freq="nope")
+
+
+def test_values_invalid_target(csv_path: Path):
+    series = load_data(csv_path)
+    with pytest.raises(DataError):
+        series.values("other")
+    assert isinstance(series, SeriesData)

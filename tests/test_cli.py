@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tfa.cli import main
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TFA_HOME", str(home))
+    monkeypatch.delenv("TFA_HOST", raising=False)
+    return home
+
+
+def _json(capsys):
+    captured = capsys.readouterr()
+    return json.loads(captured.out)
+
+
+def test_version(capsys):
+    assert main(["version"]) == 0
+    assert "tfa 0.1.0" in capsys.readouterr().out
+
+
+def test_data_json(csv_path: Path, capsys):
+    assert main(["data", str(csv_path), "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["rows"] == 96
+    assert payload["targets"] == ["sales"]
+
+
+def test_run_json_auto_pull(csv_path: Path, capsys):
+    code = main(
+        [
+            "run",
+            "theta",
+            "-d",
+            str(csv_path),
+            "--horizon",
+            "4",
+            "--json",
+        ]
+    )
+    assert code == 0
+    payload = _json(capsys)
+    assert payload["model"] == "theta:latest"
+    assert len(payload["values"]) == 4
+    assert payload["metrics"]["mase"] >= 0
+
+
+def test_run_no_fit_no_eval(csv_path: Path, capsys):
+    # no stored weights -> --no-fit must fail cleanly
+    code = main(["run", "theta", "-d", str(csv_path), "--no-fit", "--json"])
+    assert code == 1
+    assert "no stored weights" in capsys.readouterr().err.lower()
+    assert main(["run", "mean", "-d", str(csv_path), "--no-eval", "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["metrics"] == {}
+
+
+def test_train_list_show_and_run_saved(csv_path: Path, capsys):
+    code = main(
+        [
+            "train",
+            "theta",
+            "-d",
+            str(csv_path),
+            "--target",
+            "sales",
+            "--horizon",
+            "5",
+            "--holdout",
+            "0.2",
+            "--json",
+        ]
+    )
+    assert code == 0
+    trained = _json(capsys)
+    assert trained["model"] == "theta:latest"
+    assert trained["metrics"]["holdout"] == 19
+
+    assert main(["list", "--json"]) == 0
+    listing = _json(capsys)
+    assert listing[0]["name"] == "theta:latest"
+    assert listing[0]["target"] == "sales"
+
+    assert main(["show", "theta", "--json"]) == 0
+    shown = _json(capsys)
+    assert shown["manifest"]["engine"] == "theta"
+    assert shown["engine"]["fitted"] is True
+
+    assert main(["run", "theta", "--horizon", "3", "--json"]) == 0
+    forecast = _json(capsys)
+    assert len(forecast["values"]) == 3
+
+
+def test_pull_catalog_copy_rm(csv_path: Path, capsys):
+    assert main(["pull", "holt_winters", "--json"]) == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(event.get("success") for event in events)
+
+    assert main(["catalog", "--native", "--json"]) == 0
+    models = _json(capsys)
+    assert len(models) >= 17
+    assert all(model["backend"] == "builtin" for model in models)
+
+    assert main(["cp", "holt_winters", "copy"]) == 0
+    capsys.readouterr()
+    assert main(["list", "--json"]) == 0
+    names = {manifest["name"] for manifest in _json(capsys)}
+    assert "copy:latest" in names
+
+    assert main(["rm", "copy", "--yes"]) == 0
+    capsys.readouterr()
+    assert main(["list", "--json"]) == 0
+    names = {manifest["name"] for manifest in _json(capsys)}
+    assert "copy:latest" not in names
+
+
+def test_create_from_modelfile(csv_path: Path, tmp_path: Path, capsys):
+    recipe = tmp_path / "recipe.Modelfile"
+    recipe.write_text(f"FROM theta\nHORIZON 4\nTARGET sales\nTRAIN {csv_path}\n", encoding="utf-8")
+    assert main(["create", "recipe", "-f", str(recipe), "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["manifest"]["name"] == "recipe:latest"
+    assert main(["show", "recipe", "--json"]) == 0
+    assert _json(capsys)["manifest"]["state_file"] == "weights.npz"
+
+
+def test_ps_and_empty_list(capsys):
+    assert main(["ps", "--json"]) == 0
+    assert _json(capsys) == []
+    assert main(["list", "--json"]) == 0
+    assert _json(capsys) == []
+
+
+def test_table_rendering(csv_path: Path, capsys):
+    assert main(["train", "theta", "-d", str(csv_path), "--horizon", "3"]) == 0
+    capsys.readouterr()
+    assert main(["list"]) == 0
+    out = capsys.readouterr().out
+    assert "theta:latest" in out
+    assert "MASE" in out
+    assert main(["show", "theta"]) == 0
+    out = capsys.readouterr().out
+    assert "name" in out and "theta:latest" in out
+    assert main(["data", str(csv_path)]) == 0
+    out = capsys.readouterr().out
+    assert "sales" in out
+
+
+def test_errors(csv_path: Path, capsys):
+    assert main(["run", "definitely-not-real", "-d", str(csv_path)]) == 1
+    assert "unknown model" in capsys.readouterr().err.lower()
+    assert main(["data", "/tmp/definitely-missing.csv"]) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+    assert main(["rm", "missing", "--yes"]) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+    assert main(["run", "theta", "-d", str(csv_path), "--param", "bad"]) == 1
+    assert "param" in capsys.readouterr().err.lower()
+    with pytest.raises(SystemExit) as exc:
+        main(["nonsense"])
+    assert exc.value.code == 2

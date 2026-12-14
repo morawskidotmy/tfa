@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 import numpy as np
 import pandas as pd
 
+from . import markets
+
 TARGET_HINTS = (
     "value",
     "y",
@@ -56,6 +58,17 @@ TIME_NAMES = {
     "observed_at",
 }
 
+MARKET_OPTION_KEYS = (
+    "series",
+    "limit",
+    "start",
+    "end",
+    "interval",
+    "outcome",
+    "timeout",
+    "retries",
+)
+
 
 class DataError(ValueError):
     pass
@@ -78,6 +91,9 @@ class SeriesData:
     @property
     def n(self) -> int:
         return int(len(self.frame))
+
+    def __len__(self) -> int:
+        return self.n
 
     @property
     def span(self) -> str:
@@ -338,6 +354,8 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
         return payload.to_frame(name=payload.name or "value")
     if isinstance(payload, dict):
         if "csv" in payload and isinstance(payload["csv"], str):
+            if not payload["csv"].strip():
+                raise DataError("CSV payload is empty")
             return _read_csv_text(payload["csv"])
         if "records" in payload and isinstance(payload["records"], list):
             return pd.DataFrame(payload["records"])
@@ -374,7 +392,11 @@ def _download(url: str) -> tuple[bytes, str]:
         return response.read(), response.headers.get_content_type()
 
 
-def _read_source(source: Any, delimiter: str | None) -> tuple[pd.DataFrame, str, str]:
+def _read_source(
+    source: Any,
+    delimiter: str | None,
+    market_options: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, str, str]:
     """Return (frame, source label, suffix)."""
     if isinstance(source, pd.DataFrame):
         return source.copy(), "dataframe", ".csv"
@@ -385,7 +407,9 @@ def _read_source(source: Any, delimiter: str | None) -> tuple[pd.DataFrame, str,
         and "source" in source
         and not any(k in source for k in ("values", "csv", "data"))
     ):
-        return _read_source(source["source"], delimiter)
+        inherited = {key: source[key] for key in MARKET_OPTION_KEYS if key in source}
+        options = {**inherited, **(market_options or {})}
+        return _read_source(source["source"], delimiter, options)
     if isinstance(source, (list, tuple, dict)):
         return _payload_frame(source), "inline", ".json"
     if isinstance(source, Path):
@@ -400,6 +424,18 @@ def _read_source(source: Any, delimiter: str | None) -> tuple[pd.DataFrame, str,
         text = sys.stdin.read()
         return _read_csv_text(text, delimiter), "stdin", ".csv"
     if source.startswith(("http://", "https://")):
+        if markets.is_market_url(source):
+            options = {
+                key: value for key, value in (market_options or {}).items() if value is not None
+            }
+            try:
+                market_series = markets.fetch(source, **options)
+            except markets.MarketError as exc:
+                raise DataError(str(exc)) from exc
+            frame = market_series.frame.copy()
+            frame.attrs["market"] = market_series.meta
+            frame.attrs["target"] = market_series.target
+            return frame, source, ".markets"
         raw, content_type = _download(source)
         text = raw.decode("utf-8", errors="replace")
         suffix = Path(urlparse(source).path).suffix.lower()
@@ -468,6 +504,8 @@ def _normalize(
 ) -> SeriesData:
     if frame.empty:
         raise DataError("data source has no rows")
+    attrs = dict(getattr(frame, "attrs", {}) or {})
+    market_meta = attrs.get("market")
     frame = frame.copy()
     frame.columns = [str(c).strip() for c in frame.columns]
     if frame.columns.duplicated().any():
@@ -517,6 +555,10 @@ def _normalize(
                     frame = frame.drop(columns=[col])
                     break
 
+    if target is None:
+        hinted = attrs.get("target")
+        if hinted and hinted in frame.columns:
+            target = str(hinted)
     targets = _pick_target(frame, target)
     if not targets:
         raise DataError("no target columns selected")
@@ -603,8 +645,14 @@ def _normalize(
         "targets": targets,
         "time_column": time_col,
         "freq": normalized,
-        "source_type": Path(source).suffix.lstrip(".") if "/" not in source else "url",
+        "source_type": "market"
+        if market_meta
+        else "url"
+        if "://" in source
+        else (Path(source).suffix.lstrip(".") or "file"),
     }
+    if market_meta:
+        meta["market"] = market_meta
     return SeriesData(
         frame=values,
         targets=targets,
@@ -628,12 +676,25 @@ def load_data(
     fill: str = "interpolate",
     resample: bool = False,
     delimiter: str | None = None,
+    market_series: str | None = None,
+    market_limit: int | None = None,
+    market_start: Any = None,
+    market_end: Any = None,
+    market_interval: str | int | None = None,
+    market_outcome: str | None = None,
+    market_timeout: float | None = None,
+    market_retries: int | None = None,
 ) -> SeriesData:
     """Load and normalise a time series from almost anything.
 
     ``source`` may be a path, URL, inline CSV/JSON text, list of values, dict
     payload or pandas object.  ``csv``/``values``/``timestamps`` provide the same
     functionality for API callers.
+
+    Kalshi and Polymarket URLs are detected automatically.  ``market_*``
+    arguments tune those reads (``price``/``volume``/``open_interest`` target,
+    point limit, date range, interval and Polymarket outcome); they are ignored
+    for ordinary data sources.
     """
     if isinstance(source, SeriesData):
         return source
@@ -648,7 +709,21 @@ def load_data(
     if fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
         raise DataError("fill must be one of: interpolate, ffill, drop, zero, none")
 
-    frame, label, _suffix = _read_source(source, delimiter)
+    market_options = {
+        "series": market_series,
+        "limit": market_limit,
+        "start": market_start,
+        "end": market_end,
+        "interval": market_interval,
+        "outcome": market_outcome,
+        "timeout": market_timeout,
+        "retries": market_retries,
+    }
+    frame, label, _suffix = _read_source(
+        source,
+        delimiter,
+        {key: value for key, value in market_options.items() if value is not None},
+    )
     if not isinstance(frame, pd.DataFrame):
         frame = _payload_frame(frame)
     if target is None and isinstance(source, dict):

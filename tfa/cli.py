@@ -15,7 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, catalog, config
+from . import __version__, catalog, config, markets
 from .client import Client, ClientError
 from .data import DataError
 from .live import LiveOptions, LiveRunner
@@ -48,6 +48,36 @@ def _add_output(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="emit raw JSON output")
 
 
+def _add_market_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--market-series",
+        choices=["price", "volume", "open_interest"],
+        help="Kalshi/Polymarket series to use as the target (default: price)",
+    )
+    parser.add_argument(
+        "--market-limit",
+        type=int,
+        help="maximum most-recent market points to fetch (default: 1000)",
+    )
+    parser.add_argument(
+        "--market-start",
+        help="market history start (ISO date or epoch seconds)",
+    )
+    parser.add_argument(
+        "--market-end",
+        help="market history end (ISO date or epoch seconds)",
+    )
+    parser.add_argument(
+        "--market-interval",
+        choices=["auto", "1m", "1h", "1d"],
+        help="market sampling interval (default: auto)",
+    )
+    parser.add_argument(
+        "--market-outcome",
+        help="Polymarket outcome: yes, no, index or label (default: yes)",
+    )
+
+
 def _add_data_args(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
     parser.add_argument(
         "-d",
@@ -55,7 +85,7 @@ def _add_data_args(parser: argparse.ArgumentParser, *, required: bool = False) -
         "--source",
         dest="data",
         required=required,
-        help="CSV/TSV/JSON/JSONL/Parquet/Excel file, URL, or inline CSV",
+        help="CSV/TSV/JSON/JSONL/Parquet/Excel file, URL, inline CSV, or Kalshi/Polymarket URL",
     )
     parser.add_argument("-t", "--target", help="value column(s), comma separated, or 'all'")
     parser.add_argument("-n", "--horizon", type=int, help="forecast horizon (steps)")
@@ -74,6 +104,34 @@ def _add_data_args(parser: argparse.ArgumentParser, *, required: bool = False) -
         metavar="KEY=VALUE",
         help="override a model parameter (repeatable)",
     )
+    _add_market_args(parser)
+
+
+def _market_options(args: argparse.Namespace) -> dict[str, Any]:
+    values = {
+        "series": getattr(args, "market_series", None),
+        "limit": getattr(args, "market_limit", None),
+        "start": getattr(args, "market_start", None),
+        "end": getattr(args, "market_end", None),
+        "interval": getattr(args, "market_interval", None),
+        "outcome": getattr(args, "market_outcome", None),
+    }
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _market_source(source: Any, args: argparse.Namespace) -> Any:
+    """Wrap a Kalshi/Polymarket URL with optional market flags for load_data."""
+    options = _market_options(args)
+    if not options:
+        return source
+    if not isinstance(source, str) or not markets.is_market_url(source):
+        raise ValueError("--market-* options require a Kalshi or Polymarket URL")
+    return {"source": source, **options}
+
+
+def _client_data(source: Any, args: argparse.Namespace) -> Any:
+    wrapped = _market_source(source, args)
+    return {"data": wrapped} if wrapped is not source else source
 
 
 def parse_params(pairs: list[str]) -> dict[str, Any]:
@@ -153,11 +211,12 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
         "freq": args.freq,
         "time_column": args.time_column,
     }
+    wrapped = _market_source(args.data, args)
     if client is not None:
-        result = client.forecast(args.model, args.data, **options)
+        result = client.forecast(args.model, _client_data(args.data, args), **options)
     else:
         assert runtime is not None
-        data = args.data or _source_from_manifest(runtime, args.model)
+        data = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
         result = runtime.forecast(args.model, data, **options)
     if args.json:
         _json_print(result)
@@ -181,11 +240,12 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
         "save": not args.no_save,
         "from_scratch": not args.finetune,
     }
+    wrapped = _market_source(args.data, args)
     if client is not None:
-        result = client.train(args.model, args.data, **options)
+        result = client.train(args.model, _client_data(args.data, args), **options)
     else:
         assert runtime is not None
-        data = args.data or _source_from_manifest(runtime, args.model)
+        data = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
         result = runtime.train(args.model, data, **options)
     if args.json:
         _json_print(result)
@@ -212,7 +272,7 @@ def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
             train=not args.no_train,
         ):
             if args.json:
-                _json_print(event)
+                sys.stdout.write(json.dumps(event, default=str) + "\n")
             else:
                 _render_status(event)
     else:
@@ -253,7 +313,7 @@ def cmd_pull(args, client: Client | None, runtime: Runtime | None) -> int:
     assert events is not None
     for event in events:
         if args.json:
-            _json_print(event)
+            sys.stdout.write(json.dumps(event, default=str) + "\n")
         else:
             _render_status(event)
     return 0
@@ -459,10 +519,11 @@ def cmd_data(args, client: Client | None, runtime: Runtime | None) -> int:
         "time_column": args.time_column,
         "fill": args.fill,
     }
+    wrapped = _market_source(args.data, args)
     info = (
-        client.inspect(args.data, **options)
+        client.inspect(_client_data(args.data, args), **options)
         if client
-        else runtime.inspect_data(args.data, **options)
+        else runtime.inspect_data(wrapped, **options)
     )
     if args.json:
         _json_print(info)
@@ -475,7 +536,7 @@ def cmd_data(args, client: Client | None, runtime: Runtime | None) -> int:
         if isinstance(value, list):
             value = ", ".join(str(item) for item in value)
         rows.add_row(key, str(value if value is not None else "—"))
-    console.print(Panel(Group(*rows), title="data", box=box.ROUNDED, expand=False))
+    console.print(Panel(rows, title="data", box=box.ROUNDED, expand=False))
     head = info.get("head") or []
     if head:
         columns = list(head[0])
@@ -501,11 +562,12 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     else:
         render = lambda event: live_event(console, event, verbose=args.verbose)  # noqa: E731
 
+    wrapped = _market_source(args.data, args)
     if client is not None:
         try:
             for event in client.live(
                 args.model,
-                args.data,
+                _client_data(args.data, args),
                 target=args.target,
                 horizon=args.horizon,
                 interval=args.interval,
@@ -528,7 +590,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
         return 0
 
     assert runtime is not None
-    source = args.data or _source_from_manifest(runtime, args.model)
+    source = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
     options = LiveOptions(
         model=args.model,
         source=source,
@@ -674,6 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["interpolate", "ffill", "drop", "zero", "none"],
         default="interpolate",
     )
+    _add_market_args(data)
     _add_output(data)
 
     live = sub.add_parser("live", help="live forecast with a feedback + training loop")
@@ -702,6 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["interpolate", "ffill", "drop", "zero", "none"],
         default="interpolate",
     )
+    _add_market_args(live)
     live.add_argument("--max-updates", type=int, default=0)
     live.add_argument("--duration", type=float, default=0.0, help="stop after N seconds")
     live.add_argument("--verbose", action="store_true")

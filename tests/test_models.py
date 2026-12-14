@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from tfa.models import UnknownModelError, build_engine
+from tfa.models.adapters import OptionalBackendError
+from tfa.models.base import BaseEngine, ModelError, NotFitted
+from tfa.models.utils import (
+    infer_seasonality,
+    resolve_seasonality,
+    seasonal_means,
+)
+
+SEASON = 12
+
+
+def _params(name: str) -> dict:
+    base = {"seasonality": SEASON}
+    if name == "mlp":
+        base.update({"epochs": 25, "hidden": "16,8", "lags": 12, "seed": 3})
+    elif name == "arima" or name == "sarima":
+        base.update({"p": 1, "d": 0, "q": 0})
+    elif name == "auto":
+        base.update({"mode": "best", "candidates": "theta,holt_winters,seasonal_naive"})
+    elif name == "ensemble":
+        base.update({"candidates": "theta,holt_winters,seasonal_naive"})
+    return base
+
+
+ALL_ENGINES = [
+    "naive",
+    "mean",
+    "drift",
+    "seasonal_naive",
+    "ses",
+    "holt",
+    "holt_winters",
+    "theta",
+    "croston",
+    "arima",
+    "sarima",
+    "prophet",
+    "ar",
+    "ridge",
+    "mlp",
+    "ensemble",
+    "auto",
+]
+
+
+@pytest.mark.parametrize("name", ALL_ENGINES)
+def test_every_engine_fits_and_forecasts(name: str, seasonal_y: np.ndarray):
+    engine = build_engine(name, _params(name))
+    engine.fit(seasonal_y)
+    assert engine.is_fitted
+    assert engine.n_obs_ == len(seasonal_y)
+    assert engine.fitted_.size == len(seasonal_y)
+    assert engine.resid_.size > 0
+    assert np.all(np.isfinite(engine.resid_))
+
+    forecast = engine.predict(8)
+    assert len(forecast) == 8
+    assert np.all(np.isfinite(forecast.mean))
+    for low, high in ((forecast.lower80, forecast.upper80), (forecast.lower95, forecast.upper95)):
+        assert low is not None and high is not None
+        assert np.all(low <= forecast.mean + 1e-9)
+        assert np.all(high >= forecast.mean - 1e-9)
+        assert np.all(np.isfinite(low)) and np.all(np.isfinite(high))
+
+
+@pytest.mark.parametrize("name", ALL_ENGINES)
+def test_every_engine_state_roundtrip(name: str, seasonal_y: np.ndarray):
+    engine = build_engine(name, _params(name))
+    engine.fit(seasonal_y[:72])
+    expected = engine.predict(5).mean
+    clone = type(engine)(**engine.params)
+    clone.load_state(engine.to_state())
+    assert clone.is_fitted
+    np.testing.assert_allclose(clone.predict(5).mean, expected, rtol=1e-8, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "name", ["naive", "mean", "drift", "seasonal_naive", "theta", "arima", "mlp"]
+)
+def test_predict_requires_fit(name: str):
+    engine = build_engine(name, _params(name))
+    with pytest.raises(NotFitted):
+        engine.predict(3)
+
+
+def test_too_short_series_rejected():
+    for name in ("naive", "theta", "holt_winters"):
+        with pytest.raises(ModelError):
+            build_engine(name).fit([1.0, 2.0])
+
+
+def test_naive_mean_drift_formulas(seasonal_y: np.ndarray):
+    y = seasonal_y
+    naive = build_engine("naive").fit(y)
+    assert np.allclose(naive.predict(4).mean, y[-1])
+    mean = build_engine("mean").fit(y)
+    assert np.allclose(mean.predict(4).mean, y.mean())
+    drift = build_engine("drift").fit(y)
+    expected = y[-1] + (y[-1] - y[0]) / (len(y) - 1) * np.arange(1, 5)
+    np.testing.assert_allclose(drift.predict(4).mean, expected)
+
+
+def test_seasonal_naive_repeats_last_season(seasonal_y: np.ndarray):
+    engine = build_engine("seasonal_naive", {"seasonality": SEASON}).fit(seasonal_y)
+    expected = np.resize(seasonal_y[-SEASON:], 5)
+    np.testing.assert_allclose(engine.predict(5).mean, expected)
+
+
+def test_ses_holt_and_hw_update_level():
+    y = np.arange(1, 61, dtype=float) + 10
+    ses = build_engine("ses").fit(y)
+    assert ses.alpha_ > 0
+    assert ses.predict(1).mean[0] > y[-1] - 1
+    holt = build_engine("holt").fit(y)
+    assert holt.trend_ == pytest.approx(1.0, abs=0.05)
+    seasonal = y + 5 * np.sin(2 * np.pi * np.arange(60) / 12)
+    hw = build_engine("holt_winters", {"seasonality": 12}).fit(seasonal)
+    assert hw.seasonality_ == 12
+    assert np.all(np.isfinite(hw.predict(12).mean))
+
+
+def test_multiplicative_hw_on_positive_series(seasonal_y: np.ndarray):
+    engine = build_engine("holt_winters", {"seasonality": SEASON, "seasonal": "mul"}).fit(
+        np.abs(seasonal_y) + 10
+    )
+    assert engine.seasonal_mode_ == "mul"
+    assert np.all(engine.predict(12).mean > 0)
+
+
+def test_theta_multiplicative_decomposition(seasonal_y: np.ndarray):
+    engine = build_engine("theta", {"seasonality": SEASON}).fit(seasonal_y)
+    assert engine.seasonal_mode_ in {"add", "mul"}
+    assert 0 < engine.blend_ <= 0.5
+    fc = engine.predict(12).mean
+    assert np.isfinite(fc).all()
+    assert fc.max() > fc.min()
+
+
+def test_croston_handles_zeros_and_all_zero():
+    intermittent = np.array([0, 0, 5, 0, 0, 0, 3, 0, 0, 7, 0, 0, 0, 0] * 2, dtype=float)
+    engine = build_engine("croston").fit(intermittent)
+    assert engine.predict(3).mean[0] > 0
+    zero = np.zeros(20)
+    engine = build_engine("croston").fit(zero)
+    assert np.allclose(engine.predict(3).mean, 0.0)
+
+
+def test_arima_estimates_ar1():
+    rng = np.random.default_rng(3)
+    y = np.zeros(160)
+    for i in range(1, len(y)):
+        y[i] = 0.72 * y[i - 1] + rng.normal(0, 0.15)
+    engine = build_engine("arima", {"p": 1, "d": 0, "q": 0}).fit(y)
+    assert engine.p_ == 1
+    assert engine.phi_[0] == pytest.approx(0.72, abs=0.18)
+    forecast = engine.predict(10)
+    assert np.all(np.isfinite(forecast.mean))
+    width = forecast.upper95 - forecast.lower95
+    assert np.all(np.diff(width) >= -1e-9)
+
+
+def test_arima_auto_orders_on_trend():
+    y = np.arange(40, dtype=float) + np.sin(np.arange(40))
+    engine = build_engine("arima").fit(y)
+    assert engine.p_ >= 0 and engine.d_ in (0, 1) and engine.q_ >= 0
+    assert np.all(np.isfinite(engine.predict(4).mean))
+
+
+def test_sarima_captures_seasonality(seasonal_y: np.ndarray):
+    engine = build_engine("sarima", {"seasonality": 12, "p": 1, "d": 0, "q": 0}).fit(seasonal_y)
+    assert engine.seasonality_ == 12
+    fc = engine.predict(12).mean
+    assert np.isfinite(fc).all()
+    assert fc.std() > 1.0
+
+
+def test_prophet_tracks_trend(seasonal_y: np.ndarray):
+    engine = build_engine("prophet", {"seasonality": 12}).fit(seasonal_y)
+    fc = engine.predict(24).mean
+    assert np.all(np.isfinite(fc))
+    assert fc[-1] > seasonal_y.mean()
+
+
+def test_ar_and_ridge_multistep(seasonal_y: np.ndarray):
+    for name in ("ar", "ridge"):
+        engine = build_engine(name, {"lags": 12}).fit(seasonal_y)
+        assert engine.lags_ == 12
+        assert engine.predict(6).mean.shape == (6,)
+        assert np.all(np.isfinite(engine.predict(6).mean))
+
+
+def test_mlp_training_and_finetune(seasonal_y: np.ndarray):
+    params = {"lags": 12, "hidden": "16", "epochs": 40, "lr": 0.02, "seed": 4}
+    engine = build_engine("mlp", params).fit(seasonal_y)
+    assert engine.loss_ > 0
+    assert np.isfinite(engine.loss_)
+    first = engine.predict(4).mean
+    result = engine.finetune(seasonal_y + 2, epochs=5)
+    assert result["engine"] == "mlp"
+    assert result["epochs"] == 5
+    second = engine.predict(4).mean
+    assert not np.allclose(first, second)
+
+
+def test_mlp_seed_is_deterministic(seasonal_y: np.ndarray):
+    params = {"lags": 12, "hidden": "8", "epochs": 15, "seed": 11}
+    a = build_engine("mlp", params).fit(seasonal_y)
+    b = build_engine("mlp", params).fit(seasonal_y)
+    np.testing.assert_allclose(a.predict(6).mean, b.predict(6).mean, rtol=1e-10)
+
+
+def test_ensemble_weights_and_best_mode(seasonal_y: np.ndarray):
+    ensemble = build_engine(
+        "ensemble", {"seasonality": 12, "candidates": "theta,holt_winters,seasonal_naive"}
+    ).fit(seasonal_y)
+    assert len(ensemble.engines_) >= 1
+    assert np.isclose(np.sum(ensemble.weights_), 1.0)
+    assert ensemble.mode_ == "ensemble"
+    assert np.all(np.isfinite(ensemble.predict(6).mean))
+
+    best = build_engine(
+        "auto", {"seasonality": 12, "candidates": "theta,holt_winters,seasonal_naive"}
+    ).fit(seasonal_y)
+    assert best.mode_ == "best"
+    assert len(best.engines_) == 1
+    assert np.isclose(best.weights_[0], 1.0)
+
+
+def test_ensemble_nested_state_roundtrip(seasonal_y: np.ndarray):
+    engine = build_engine(
+        "ensemble", {"seasonality": 12, "candidates": "theta,seasonal_naive"}
+    ).fit(seasonal_y[:72])
+    expected = engine.predict(6).mean
+    clone = build_engine("ensemble", engine.params)
+    clone.load_state(engine.to_state())
+    assert len(clone.engines_) == len(engine.engines_)
+    np.testing.assert_allclose(clone.predict(6).mean, expected, rtol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "name", ["naive", "mean", "drift", "seasonal_naive", "ses", "holt", "holt_winters"]
+)
+def test_absorb_updates_state(name: str, seasonal_y: np.ndarray):
+    engine = build_engine(name, {"seasonality": 12}).fit(seasonal_y[:72])
+    before = engine.predict(3).mean
+    updated = np.concatenate([seasonal_y[:72], np.full(4, seasonal_y[-1] + 50)])
+    assert engine.absorb(updated)
+    after = engine.predict(3).mean
+    assert engine.n_obs_ == len(updated)
+    assert np.all(np.isfinite(after))
+    if name in {"naive", "seasonal_naive", "mean", "drift"}:
+        assert not np.allclose(before, after)
+
+
+def test_absorb_ar_and_mlp_history(seasonal_y: np.ndarray):
+    ar = build_engine("ar", {"lags": 12}).fit(seasonal_y[:72])
+    updated = np.concatenate([seasonal_y[:72], seasonal_y[72:76]])
+    assert ar.absorb(updated)
+    np.testing.assert_allclose(ar.history_, updated[-12:])
+    mlp = build_engine("mlp", {"lags": 12, "epochs": 5, "hidden": "8"}).fit(seasonal_y[:72])
+    assert mlp.absorb(updated)
+    np.testing.assert_allclose(mlp.history_, updated[-12:])
+
+
+def test_unknown_model_and_adapter_errors():
+    with pytest.raises(UnknownModelError):
+        build_engine("definitely-not-real")
+    with pytest.raises(OptionalBackendError, match="tfa\\[hf\\]"):
+        build_engine("chronos-2").fit(np.arange(20.0))
+    with pytest.raises(OptionalBackendError, match="huggingface"):
+        build_engine("chronos-3-large").fit(np.arange(20.0))
+
+
+def test_infer_seasonality_helpers(seasonal_y: np.ndarray):
+    assert infer_seasonality(seasonal_y) == 12
+    assert infer_seasonality(np.ones(30)) == 1
+    assert infer_seasonality(np.arange(5.0)) == 1
+    assert resolve_seasonality(seasonal_y, 0) == 12
+    assert resolve_seasonality(seasonal_y, 6) == 6
+    assert resolve_seasonality(seasonal_y, 500) <= len(seasonal_y) // 2
+    season = seasonal_means(seasonal_y, 12)
+    assert season.size == len(seasonal_y)
+    assert abs(season.mean()) < 1e-7
+
+
+def test_constant_series_is_supported():
+    for name in ("naive", "mean", "drift", "ses", "theta", "holt_winters"):
+        engine = build_engine(name, {"seasonality": 1}).fit(np.full(20, 5.0))
+        forecast = engine.predict(3)
+        assert np.all(np.isfinite(forecast.mean))
+        assert np.allclose(forecast.mean, 5.0, atol=1e-6)
+
+
+def test_base_engine_abstract():
+    with pytest.raises(TypeError):
+        BaseEngine()

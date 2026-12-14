@@ -140,6 +140,63 @@ What is detected automatically:
 
 `tfa data` reports the inferred schema, the first rows and any warnings. `--freq` normalises the sampling frequency; resampling to that frequency is available in the Python API via `load_data(..., resample=True)`.
 
+## Market data (Kalshi / Polymarket)
+
+Point `tfa` at a public Kalshi or Polymarket URL and it resolves the market through the official APIs and converts it into the same timestamped numeric series used everywhere else — models, forecasts and the live feedback loop need no changes. Only public, read-only market data is fetched; `tfa` never sends orders.
+
+Supported URL forms:
+
+| Venue | URLs |
+| --- | --- |
+| Kalshi | `https://kalshi.com/markets/<series>`, `https://kalshi.com/markets/<series>/<slug>`, `https://kalshi.com/markets/<series>/<slug>/<market-ticker>`, `https://kalshi.com/events/<event-ticker>` |
+| Kalshi API | `https://api.elections.kalshi.com/trade-api/v2/markets/<ticker>`, `.../events/<event-ticker>`, `.../series/<series-ticker>` |
+| Polymarket | `https://polymarket.com/event/<event-slug>`, `https://polymarket.com/event/<event-slug>/<market-slug>`, `https://polymarket.com/market/<market-slug>` |
+| Polymarket API | `https://gamma-api.polymarket.com/markets?slug=<slug>`, `https://gamma-api.polymarket.com/events?slug=<slug>`, `https://clob.polymarket.com/prices-history?market=<token-id>` |
+
+What you get:
+
+- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. Event and series URLs pick the most liquid open market; pass a market ticker in the URL to be explicit. If candlesticks are empty, recent trade history is used as a fallback.
+- **Polymarket** — YES token price history from the CLOB as `price` in `[0, 1]`. Public CLOB history has no per-point volume, so Gamma's aggregate `volume`/`liquidity` are reported in the metadata instead.
+- A pandas `DatetimeIndex` (UTC) with numeric columns; `price` is the default target. `--target volume` (Kalshi) or `--target open_interest` selects another column.
+
+```bash
+# Inspect the resolved series, schema and first rows.
+uv run tfa data 'https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc'
+
+# Forecast a market probability directly.
+uv run tfa run theta --data 'https://polymarket.com/event/<event-slug>' --horizon 12
+
+# Live polling works like any other source; a full history is fetched each cycle.
+uv run tfa live theta --source 'https://kalshi.com/events/<event-ticker>' \
+  --interval 60 --duration 600
+
+# Market-specific options (defaults: price, 1000 points, auto interval).
+uv run tfa data 'https://kalshi.com/events/<event-ticker>' \
+  --market-series volume --market-limit 500 --market-interval 1d
+```
+
+From Python the same options are keyword arguments:
+
+```python
+from tfa.data import load_data
+
+series = load_data(
+    "https://kalshi.com/markets/<series>/<slug>",
+    market_series="price",
+    market_limit=500,
+    market_start="2026-01-01",
+)
+print(series.frame.tail())
+```
+
+Auth and rate limits:
+
+- Public reads normally need no credentials. Kalshi accepts optional RSA credentials via `KALSHI_API_KEY` and `KALSHI_API_SECRET` (PEM file path or PEM text) if a deployment requires signed requests; the optional `cryptography` package is then needed. `POLYMARKET_API_KEY` is only forwarded to the CLOB as `POLY_API_KEY` for gateways that expect it.
+- Kalshi documents roughly 10 requests/second per key/IP; Polymarket Gamma/CLOB limits are per endpoint and change over time. Keep `tfa live --interval` at 30 seconds or more, and use `--market-limit` to bound history requests.
+- Timeouts default to 15 seconds with two retries on 429/5xx and network errors. Exhausted network errors say so explicitly.
+
+> Market data is provided for research and forecasting only, not financial advice. It is read-only public data and may be delayed, incomplete or revised by the venue.
+
 ## Models
 
 ### Native engines
@@ -286,13 +343,13 @@ tfa show MODEL       manifest, params, metrics, engine details, Modelfile
 tfa rm MODEL -y      remove a model
 tfa cp SRC DST       copy a model
 tfa catalog          browse all 76 models (--search, --family, --backend, --native)
-tfa data SOURCE      inspect auto-parsed data (-t, --freq, --time-column, --fill)
+tfa data SOURCE      inspect auto-parsed data (-t, --freq, --time-column, --fill, --market-*)
 tfa serve            HTTP daemon (--host 127.0.0.1 --port 11435)
 tfa tui              terminal UI (-d, -m)
 tfa version
 ```
 
-Global options: `-H/--host` to send commands to a running daemon instead of running in-process (`TFA_HOST` does the same via the environment). `TFA_HOME` relocates the store. Most data-producing commands accept `--json`; data flags are `-d/--data`, `-t/--target`, `-n/--horizon`, `--freq`, `--time-column`, `--fill` and repeatable `--param KEY=VALUE`.
+Global options: `-H/--host` to send commands to a running daemon instead of running in-process (`TFA_HOST` does the same via the environment). `TFA_HOME` relocates the store. Most data-producing commands accept `--json`; data flags are `-d/--data`, `-t/--target`, `-n/--horizon`, `--freq`, `--time-column`, `--fill` and repeatable `--param KEY=VALUE`. Kalshi/Polymarket URLs also accept `--market-series`, `--market-limit`, `--market-start`, `--market-end`, `--market-interval` and `--market-outcome`.
 
 ## HTTP API
 

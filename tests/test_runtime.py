@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tfa.data import DataError
+from tfa.models import UnknownModelError
+from tfa.models.adapters import OptionalBackendError
+from tfa.runtime import Runtime
+from tfa.store import ModelNotFound
+
+
+def test_forecast_auto_pulls_and_returns_payload(runtime: Runtime, csv_path: Path):
+    result = runtime.forecast("theta", csv_path, horizon=6)
+    assert result["model"] == "theta:latest"
+    assert result["engine"] == "theta"
+    assert result["target"] == "sales"
+    assert result["horizon"] == 6
+    assert len(result["forecast"]) == 6 == len(result["values"])
+    assert result["pulled"] is True
+    assert result["metrics"]["mase"] >= 0
+    assert result["history"]["values"]
+    assert result["freq"] == "MS"
+    assert "forecast" in result
+    assert runtime.store.exists("theta")
+
+
+def test_forecast_saved_model_without_data(runtime: Runtime, csv_path: Path):
+    trained = runtime.train("theta", csv_path, horizon=6)
+    manifest = trained["manifest"]
+    assert manifest["data"]["source"] == str(csv_path)
+    source = manifest["data"]["source"]
+    result = runtime.forecast("theta", source, horizon=3)
+    assert len(result["values"]) == 3
+
+
+def test_forecast_params_override_and_no_eval(runtime: Runtime, csv_path: Path):
+    result = runtime.forecast(
+        "holt_winters",
+        csv_path,
+        horizon=4,
+        params={"seasonality": 12, "seasonal": "mul"},
+        evaluate_=False,
+        include_history=False,
+    )
+    assert result["metrics"] == {}
+    assert "history" not in result
+    assert result["engine_info"]["params"]["seasonal"] == "mul"
+
+
+def test_forecast_multiple_targets(runtime: Runtime, tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2020-01-01", periods=48, freq="MS"),
+            "sales": np.linspace(10, 30, 48),
+            "orders": np.linspace(5, 20, 48),
+        }
+    )
+    path = tmp_path / "two.csv"
+    frame.to_csv(path, index=False)
+    result = runtime.forecast("theta", path, target="all", horizon=3, evaluate_=False)
+    assert result["targets"] == ["sales", "orders"]
+    assert len(result["results"]) == 2
+    assert all(len(item["values"]) == 3 for item in result["results"])
+
+
+def test_forecast_from_values_payload(runtime: Runtime):
+    result = runtime.forecast(
+        "naive",
+        {"values": [1, 2, 3, 4, 5, 6, 7, 8], "timestamps": list(range(8))},
+        horizon=2,
+        evaluate_=False,
+    )
+    assert result["values"] == [8.0, 8.0]
+    assert result["freq"] is None
+
+
+def test_train_persists_weights_and_metrics(runtime: Runtime, csv_path: Path):
+    result = runtime.train(
+        "holt_winters",
+        csv_path,
+        target="sales",
+        horizon=12,
+        holdout=0.25,
+        save=True,
+    )
+    assert result["target"] == "sales"
+    assert result["holdout"] == 24
+    assert result["metrics"]["mase"] >= 0
+    assert result["metrics"]["holdout"] == 24
+    manifest = runtime.store.read_manifest("holt_winters")
+    assert manifest["trained_at"]
+    assert manifest["state_file"] == "weights.npz"
+    assert manifest["horizon"] == 12
+    assert manifest["data"]["rows"] == 96
+    engine, _ = runtime.store.load_engine("holt_winters")
+    assert engine.is_fitted
+    assert np.all(np.isfinite(engine.predict(3).mean))
+
+
+def test_train_holdout_integer_and_finetune(runtime: Runtime, csv_path: Path):
+    runtime.train(
+        "mlp", csv_path, horizon=6, holdout=6, epochs=4, params={"lags": 12, "hidden": "8"}
+    )
+    first = runtime.forecast("mlp", csv_path, horizon=3, evaluate_=False)
+    result = runtime.train(
+        "mlp",
+        csv_path,
+        horizon=3,
+        holdout=3,
+        epochs=3,
+        params={"lags": 12, "hidden": "8"},
+        from_scratch=False,
+    )
+    assert result["metrics"]["holdout"] == 3
+    second = runtime.forecast("mlp", csv_path, horizon=3, evaluate_=False)
+    assert first["values"] != second["values"]
+
+
+def test_train_requires_single_target(runtime: Runtime, tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2020-01-01", periods=24, freq="MS"),
+            "a": np.arange(24.0),
+            "b": np.arange(24.0),
+        }
+    )
+    path = tmp_path / "two.csv"
+    frame.to_csv(path, index=False)
+    with pytest.raises(DataError, match="single target"):
+        runtime.train("theta", path, target="all")
+
+
+def test_pull_builtin_and_adapter(runtime: Runtime):
+    events = list(runtime.pull("holt_winters"))
+    assert any(event.get("success") for event in events)
+    assert runtime.store.exists("holt_winters")
+    again = list(runtime.pull("holt_winters"))
+    assert again[0]["status"] == "already present"
+
+    adapter_events = list(runtime.pull("patchtst"))
+    assert runtime.store.exists("patchtst")
+    assert any(
+        "neural" in str(event.get("warning", ""))
+        or "neuralforecast" in str(event.get("status", ""))
+        for event in adapter_events
+    )
+
+
+def test_pull_unknown(runtime: Runtime):
+    with pytest.raises(UnknownModelError):
+        list(runtime.pull("nope-not-real"))
+
+
+def test_create_from_modelfile(runtime: Runtime, csv_path: Path, tmp_path: Path):
+    modelfile = tmp_path / "recipe.Modelfile"
+    modelfile.write_text(
+        f"""
+        FROM theta
+        PARAM seasonality 12
+        TARGET sales
+        HORIZON 6
+        FREQ MS
+        TRAIN {csv_path.name}
+        """,
+        encoding="utf-8",
+    )
+    # recreate the data next to the Modelfile so the relative TRAIN resolves
+    csv_path.replace(tmp_path / csv_path.name)
+    result = runtime.create(
+        "recipe",
+        modelfile.read_text(),
+        force=True,
+        base_dir=str(tmp_path),
+    )
+    manifest = result["manifest"]
+    assert manifest["name"] == "recipe:latest"
+    assert manifest["engine"] == "theta"
+    assert runtime.store.exists("recipe")
+    assert runtime.store.read_manifest("recipe")["state_file"] == "weights.npz"
+    assert (runtime.store.path_for("recipe") / "Modelfile").is_file()
+    forecast = runtime.forecast("recipe", tmp_path / csv_path.name, horizon=3)
+    assert len(forecast["values"]) == 3
+
+
+def test_create_without_training_and_force(runtime: Runtime, tmp_path: Path):
+    text = "FROM holt_winters\nPARAM seasonality 12\n"
+    result = runtime.create("recipe2", text, train=False)
+    assert result["manifest"]["engine"] == "holt_winters"
+    assert runtime.store.read_manifest("recipe2")["state_file"] is None
+    runtime.create("recipe2", text, train=False, force=True)
+    assert runtime.store.read_manifest("recipe2")["state_file"] is None
+
+
+def test_create_unknown_base(runtime: Runtime):
+    with pytest.raises(UnknownModelError):
+        runtime.create("x", "FROM nope-not-real\n", train=False)
+
+
+def test_show_and_inspect(runtime: Runtime, csv_path: Path):
+    runtime.train("theta", csv_path, horizon=3)
+    info = runtime.show("theta")
+    assert info["manifest"]["name"] == "theta:latest"
+    assert info["engine"]["name"] == "theta"
+    assert "modelfile" not in info
+    inspected = runtime.inspect_data(csv_path)
+    assert inspected["rows"] == 96
+    assert inspected["targets"] == ["sales"]
+    assert inspected["head"]
+
+
+def test_copy_and_delete(runtime: Runtime, csv_path: Path):
+    runtime.train("theta", csv_path, horizon=3)
+    assert runtime.copy("theta", "copy") == "copy:latest"
+    assert runtime.store.exists("copy")
+    assert runtime.delete("theta") == "theta:latest"
+    assert not runtime.store.exists("theta")
+    with pytest.raises(ModelNotFound):
+        runtime.delete("theta")
+
+
+def test_sessions_lifecycle(runtime: Runtime):
+    session = runtime.new_session("theta", "forecast", source="x.csv", horizon=3)
+    assert len(runtime.ps()) == 1
+    runtime.finish_session(session, status="done")
+    assert runtime.ps()[0]["status"] == "done"
+    with runtime.session("theta", "train") as context:
+        context.touch(message="working")
+    assert runtime.ps()[0]["status"] == "done"
+
+
+def test_unknown_model_suggestions(runtime: Runtime):
+    with pytest.raises(UnknownModelError, match="Did you mean"):
+        runtime.forecast("theata", [1, 2, 3, 4, 5, 6, 7, 8])
+
+
+def test_forecast_adapter_backend_error(runtime: Runtime, csv_path: Path):
+    with pytest.raises(OptionalBackendError, match="tfa\\[hf\\]"):
+        runtime.forecast("chronos-2", csv_path, horizon=3)
+
+
+def test_resolve_without_auto_pull(runtime: Runtime):
+    with pytest.raises(ModelNotFound):
+        runtime.resolve("theta", auto_pull=False)
+    list(runtime.pull("theta"))
+    manifest, pulled = runtime.resolve("theta", auto_pull=False)
+    assert manifest["name"] == "theta:latest"
+    assert pulled is False

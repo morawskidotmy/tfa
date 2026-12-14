@@ -69,6 +69,7 @@ class Client:
         payload: dict[str, Any],
         *,
         timeout: float | None = None,
+        raise_on_error: bool = True,
     ) -> Iterator[dict[str, Any]]:
         data = json.dumps(payload, default=str).encode("utf-8")
         request = urllib.request.Request(
@@ -96,7 +97,7 @@ class Client:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(event, dict) and event.get("error") and len(event) == 1:
+                if raise_on_error and isinstance(event, dict) and event.get("error"):
                     raise ClientError(str(event["error"]))
                 yield event
         finally:
@@ -178,4 +179,4 @@ class Client:
                 body.update(data)
             else:
                 body["source"] = data
-        yield from self._stream("/api/live", body, timeout=86400)
+        yield from self._stream("/api/live", body, timeout=86400, raise_on_error=False)

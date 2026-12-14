@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tfa.data import DataError
+from tfa.live import FeedbackTracker, LiveOptions, LiveRunner
+from tfa.models.base import Forecast
+
+
+def _frame(values, start="2026-01-01") -> pd.DataFrame:
+    index = pd.date_range(start, periods=len(values), freq="h")
+    return pd.DataFrame({"sales": np.asarray(values, float)}, index=index)
+
+
+def test_feedback_tracker_scores_and_accumulates():
+    tracker = FeedbackTracker()
+    history = _frame(np.arange(24, dtype=float))
+    tracker.initialize(history, "sales")
+    future = pd.date_range("2026-01-02", periods=3, freq="h")
+    records = [
+        {"value": 24.5, "lower80": 23.0, "upper80": 26.0, "lower95": 22.0, "upper95": 27.0},
+        {"value": 25.5, "lower80": 24.0, "upper80": 27.0, "lower95": 23.0, "upper95": 28.0},
+        {"value": 26.0, "lower80": 25.0, "upper80": 27.0, "lower95": 24.0, "upper95": 28.0},
+    ]
+    forecast = Forecast(mean=np.array([24.5, 25.5, 26.0]))
+    tracker.register(future, forecast, records)
+    assert len(tracker.pending) == 3
+
+    extended = pd.concat([history, _frame([25.0, 26.0, 26.5], start="2026-01-02")], axis=0)
+    event = tracker.score(extended, "sales")
+    assert event is not None
+    assert event["scored"] == 3
+    assert event["new_rows"] == 3
+    metrics = tracker.metrics()
+    assert metrics["n"] == 3
+    assert metrics["mae"] == pytest.approx((0.5 + 0.5 + 0.5) / 3, rel=1e-4)
+    assert metrics["bias"] == pytest.approx(-0.5, rel=1e-4)
+    assert metrics["coverage80"] == 1.0
+    assert metrics["coverage95"] == 1.0
+
+
+def test_feedback_tracker_partial_and_duplicate_scoring():
+    tracker = FeedbackTracker()
+    history = _frame(np.arange(10, dtype=float))
+    tracker.initialize(history, "sales")
+    future = pd.date_range("2026-01-01 10:00", periods=4, freq="h")
+    records = [{"value": 10.0 + i} for i in range(4)]
+    tracker.register(future, Forecast(mean=np.arange(10, 14, dtype=float)), records)
+
+    partial = pd.concat([history, _frame([10.5, 11.5], start="2026-01-01 10:00")], axis=0)
+    event = tracker.score(partial, "sales")
+    assert event["scored"] == 2
+    assert len(tracker.pending) == 2
+
+    extended = pd.concat([partial, _frame([12.5, 13.5], start="2026-01-01 12:00")], axis=0)
+    event = tracker.score(extended, "sales")
+    assert event["scored"] == 2
+    assert tracker.metrics()["n"] == 4
+    assert tracker.score(extended, "sales") is None
+
+
+def _write_live_csv(path: Path, rows: int = 48) -> None:
+    index = pd.date_range("2026-01-01", periods=rows, freq="h")
+    values = 100 + 0.4 * np.arange(rows) + 5 * np.sin(2 * np.pi * np.arange(rows) / 24)
+    frame = pd.DataFrame({"timestamp": index, "sales": np.round(values, 3)})
+    frame.to_csv(path, index=False)
+
+
+def _append_rows(path: Path, count: int, delay: float = 0.25) -> threading.Thread:
+    def worker():
+        time.sleep(delay)
+        for i in range(count):
+            with path.open("a", encoding="utf-8") as handle:
+                ts = pd.Timestamp("2026-01-04") + pd.Timedelta(hours=i)
+                handle.write(f"{ts:%Y-%m-%d %H:%M:%S},{135 + i * 0.7:.3f}\n")
+            time.sleep(delay)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_live_runner_feedback_training_and_persistence(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 72)
+    _append_rows(path, 4, delay=0.2)
+    options = LiveOptions(
+        model="theta",
+        source=str(path),
+        target="sales",
+        horizon=4,
+        interval=0.1,
+        retrain=True,
+        save=True,
+        max_updates=2,
+        train_timeout=20,
+    )
+    events: list[dict] = []
+    runner = LiveRunner(runtime, options)
+    runner.run(events.append)
+
+    kinds = [event["event"] for event in events]
+    assert kinds[0] == "forecast"
+    assert "feedback" in kinds
+    forecast_events = [event for event in events if event["event"] == "forecast"]
+    assert forecast_events[0]["reason"] == "initial"
+    assert any(event.get("reason") == "update" for event in forecast_events)
+    assert "training" in kinds
+    assert "trained" in kinds
+    feedback = next(event for event in events if event["event"] == "feedback")
+    assert feedback["scored"] >= 1
+    assert feedback["metrics"]["n"] >= 1
+    trained = next(event for event in events if event["event"] == "trained")
+    assert trained["generation"] >= 1
+    assert trained["seconds"] >= 0
+    assert kinds[-1] == "stopped"
+    manifest = runtime.store.read_manifest("theta")
+    assert manifest["state_file"] == "weights.npz"
+    assert manifest["data"]["rows"] >= 72
+    assert manifest["metrics"]["n"] >= 1
+
+
+def test_live_runner_absorb_reports_and_no_retrain(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 60)
+    _append_rows(path, 2, delay=0.15)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.1,
+        retrain=False,
+        save=False,
+        max_updates=1,
+    )
+    events: list[dict] = []
+    LiveRunner(runtime, options).run(events.append)
+    assert not any(event["event"] == "training" for event in events)
+    updates = [event for event in events if event.get("reason") == "update"]
+    assert updates
+    assert updates[0]["absorbed"] is True
+    assert updates[0]["forecast"][0]["value"] != events[0]["forecast"][0]["value"]
+
+
+def test_live_runner_initial_only_duration(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path)
+    options = LiveOptions(
+        model="mean",
+        source=str(path),
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.4,
+    )
+    events: list[dict] = []
+    LiveRunner(runtime, options).run(events.append)
+    kinds = [event["event"] for event in events]
+    assert kinds[0] == "forecast"
+    assert "ready" in kinds
+    assert kinds[-1] == "stopped"
+    assert not any(event["event"] == "feedback" for event in events)
+
+
+def test_live_runner_invalid_source(runtime, tmp_path: Path):
+    options = LiveOptions(
+        model="naive",
+        source=str(tmp_path / "missing.csv"),
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+    )
+    events: list[dict] = []
+    with pytest.raises(DataError):
+        LiveRunner(runtime, options).run(events.append)
+    assert any(event["event"] == "error" and event["stage"] == "run" for event in events)
+
+
+def test_live_runner_validates_target(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="wrong",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+    )
+    events: list[dict] = []
+    with pytest.raises(DataError):
+        LiveRunner(runtime, options).run(events.append)
+    assert any(event["event"] == "error" for event in events)

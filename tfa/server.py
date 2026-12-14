@@ -159,12 +159,11 @@ class TFAHandler(BaseHTTPRequestHandler):
                 name = self._required(body, "name", "model")
                 self._json({"status": "deleted", "model": self.runtime.delete(name)})
             elif path == "/api/copy":
-                self._json(
-                    self.runtime.copy(
-                        self._required(body, "source"),
-                        self._required(body, "destination"),
-                    )
+                copied = self.runtime.copy(
+                    self._required(body, "source"),
+                    self._required(body, "destination"),
                 )
+                self._json({"status": "copied", "model": copied})
             elif path == "/api/forecast":
                 self._json(self._forecast(body))
             elif path == "/api/train":
@@ -310,6 +309,21 @@ class TFAHandler(BaseHTTPRequestHandler):
             self.runtime.finish_session(session)
         result["session_id"] = session.id
         return result
+
+    def _inspect(self, body: dict[str, Any]) -> dict[str, Any]:
+        data = self._data(body)
+        if data is None:
+            model = body.get("model") or body.get("name")
+            if not model:
+                raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
+            data = self._manifest_data(model)
+        return self.runtime.inspect_data(
+            data,
+            target=body.get("target"),
+            freq=body.get("freq"),
+            time_column=body.get("time_column"),
+            fill=body.get("fill", "interpolate"),
+        )
 
     def _train(self, body: dict[str, Any]) -> dict[str, Any]:
         model = self._required(body, "model", "name")

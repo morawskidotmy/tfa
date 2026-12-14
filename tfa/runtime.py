@@ -89,7 +89,7 @@ def _split_targets(value: str | None) -> list[str]:
 
 class Runtime:
     def __init__(self, store: ModelStore | None = None):
-        self.store = store or ModelStore()
+        self.store = store if store is not None else ModelStore()
         self.sessions: dict[str, Session] = {}
         self._session_lock = threading.RLock()
 
@@ -421,8 +421,12 @@ class Runtime:
                         )
                     except Exception:  # noqa: BLE001 - evaluation must not break inference
                         eval_metrics = {}
-            if fit or not engine.is_fitted:
+            if fit:
                 engine.fit(y)
+            elif not engine.is_fitted:
+                raise ModelError(
+                    f"{ref} has no stored weights; run `tfa train {ref}` or omit --no-fit"
+                )
             forecast = engine.predict(horizon)
             future = series.future_index(horizon)
             records = []
