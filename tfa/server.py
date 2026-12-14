@@ -1,0 +1,423 @@
+"""Ollama-shaped HTTP API for tfa.
+
+Endpoints::
+
+    GET  /                       health
+    GET  /api/version
+    GET  /api/tags               local models
+    GET  /api/ps                 running sessions
+    GET  /api/catalog            full model catalog
+    POST /api/show               manifest + engine details
+    POST /api/pull               register / prepare a model       (NDJSON)
+    POST /api/create             build a model from a Modelfile   (NDJSON)
+    POST /api/delete
+    POST /api/copy
+    POST /api/forecast           one-shot forecast
+    POST /api/train              fit / fine-tune and persist
+    POST /api/inspect            data schema + summary
+    POST /api/live               continuous live feedback loop    (NDJSON)
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__, catalog, config
+from .live import LiveOptions, LiveRunner
+from .runtime import Runtime
+from .store import ModelStore
+
+
+def _compact(value: Any, limit: int = 200) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+class TFAHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"tfa/{__version__}"
+    runtime: Runtime
+    verbose = False
+
+    # -- plumbing ----------------------------------------------------------
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        if self.verbose:
+            sys.stderr.write(f"[tfa] {self.address_string()} {fmt % args}\n")
+
+    def _headers(self, status: int, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _json(self, payload: Any, status: int = 200) -> None:
+        body = json.dumps(payload, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, message: str, status: int = 400) -> None:
+        self._json({"error": message}, status=status)
+
+    def _body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid JSON body: {exc}") from exc
+        if payload is None:
+            return {}
+        if not isinstance(payload, dict):
+            raise ValueError("request body must be a JSON object")
+        return payload
+
+    def _stream(self, events) -> None:
+        self._headers(200, "application/x-ndjson")
+        try:
+            for event in events:
+                if isinstance(event, bytes):
+                    line = event
+                else:
+                    line = json.dumps(event, default=str).encode("utf-8")
+                self.wfile.write(line + b"\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    # -- routing -----------------------------------------------------------
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._headers(204, "text/plain")
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path == "/":
+                self._json({"app": "tfa", "version": __version__, "status": "running"})
+            elif path == "/api/version":
+                self._json({"version": __version__})
+            elif path == "/api/tags":
+                self._json({"models": self._tags()})
+            elif path == "/api/ps":
+                self._json({"models": self.runtime.ps()})
+            elif path == "/api/catalog":
+                query = parse_qs(parsed.query)
+                q = (query.get("q") or [""])[0]
+                family = (query.get("family") or [None])[0]
+                backend = (query.get("backend") or [None])[0]
+                models = []
+                for entry in catalog.search(q, family=family, backend=backend):
+                    data = asdict(entry)
+                    data["label"] = entry.label
+                    data["runnable"] = entry.runnable
+                    models.append(data)
+                self._json({"models": models})
+            else:
+                self._error(f"unknown endpoint {path}", 404)
+        except Exception as exc:  # noqa: BLE001
+            self._error(str(exc), 500)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        try:
+            body = self._body()
+            name = body.get("name") or body.get("model")
+            if not name:
+                raise ValueError("name is required")
+            self._json({"status": "deleted", "model": self.runtime.delete(name)})
+        except Exception as exc:  # noqa: BLE001
+            self._error(str(exc), 400)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        try:
+            body = self._body()
+            if path == "/api/show":
+                self._json(self.runtime.show(self._required(body, "name", "model")))
+            elif path == "/api/tags":
+                self._json({"models": self._tags()})
+            elif path == "/api/pull":
+                self._stream(self._pull(body))
+            elif path == "/api/create":
+                self._stream(self._create(body))
+            elif path == "/api/delete":
+                name = self._required(body, "name", "model")
+                self._json({"status": "deleted", "model": self.runtime.delete(name)})
+            elif path == "/api/copy":
+                self._json(
+                    self.runtime.copy(
+                        self._required(body, "source"),
+                        self._required(body, "destination"),
+                    )
+                )
+            elif path == "/api/forecast":
+                self._json(self._forecast(body))
+            elif path == "/api/train":
+                self._json(self._train(body))
+            elif path == "/api/inspect":
+                self._json(self._inspect(body))
+            elif path == "/api/live":
+                self._live(body)
+            else:
+                self._error(f"unknown endpoint {path}", 404)
+        except KeyError as exc:
+            self._error(f"missing field: {exc}", 400)
+        except (ValueError, TypeError) as exc:
+            self._error(str(exc), 400)
+        except FileNotFoundError as exc:
+            self._error(str(exc), 404)
+        except Exception as exc:  # noqa: BLE001
+            if self.verbose:
+                traceback.print_exc()
+            self._error(str(exc), 500)
+
+    # -- helpers -----------------------------------------------------------
+    @staticmethod
+    def _required(body: dict[str, Any], *keys: str) -> Any:
+        for key in keys:
+            if body.get(key) not in (None, ""):
+                return body[key]
+        raise KeyError(" or ".join(keys))
+
+    def _tags(self) -> list[dict[str, Any]]:
+        models = []
+        for manifest in self.runtime.list():
+            models.append(
+                {
+                    "name": manifest.get("name"),
+                    "model": manifest.get("name"),
+                    "modified_at": manifest.get("modified_at"),
+                    "size": manifest.get("size", 0),
+                    "digest": manifest.get("catalog"),
+                    "details": {
+                        "family": manifest.get("family"),
+                        "parameter_size": manifest.get("engine"),
+                        "quantization_level": "none",
+                        "backend": manifest.get("backend", "builtin"),
+                    },
+                    "metrics": manifest.get("metrics") or {},
+                    "trained_at": manifest.get("trained_at"),
+                }
+            )
+        return models
+
+    def _data(self, body: dict[str, Any]) -> Any:
+        if body.get("data") is not None:
+            return body["data"]
+        if body.get("source") is not None:
+            return body["source"]
+        if body.get("csv") is not None:
+            return {"csv": body["csv"]}
+        if body.get("values") is not None:
+            return {
+                "values": body["values"],
+                "timestamps": body.get("timestamps"),
+                "target": body.get("target"),
+            }
+        return None
+
+    def _manifest_data(self, model: str) -> Any:
+        manifest, _ = self.runtime.resolve(model)
+        data = manifest.get("data") or {}
+        source = data.get("source")
+        if not source:
+            raise ValueError(
+                "no data supplied; pass `data`, `source`, `csv` or `values`, "
+                "or train the model with a data source first"
+            )
+        return source
+
+    def _pull(self, body: dict[str, Any]):
+        name = self._required(body, "name", "model")
+        yield {"status": "pulling manifest", "model": name}
+        try:
+            yield from self.runtime.pull(name, force=bool(body.get("force")))
+        except Exception as exc:  # noqa: BLE001
+            yield {"error": str(exc), "success": False}
+
+    def _create(self, body: dict[str, Any]):
+        name = self._required(body, "name")
+        modelfile = body.get("modelfile") or body.get("modelfile_text")
+        if not modelfile:
+            raise ValueError("modelfile text is required")
+        yield {"status": "parsing modelfile", "model": name}
+        try:
+            result = self.runtime.create(
+                name,
+                modelfile,
+                data=self._data(body),
+                target=body.get("target"),
+                horizon=body.get("horizon"),
+                params=body.get("params") or None,
+                force=bool(body.get("force")),
+                train=bool(body.get("train", True)),
+            )
+            manifest = result.get("manifest") or {}
+            yield {
+                "status": "success",
+                "model": manifest.get("name", name),
+                "metrics": result.get("metrics") or manifest.get("metrics") or {},
+                "success": True,
+            }
+        except Exception as exc:  # noqa: BLE001
+            yield {"error": str(exc), "success": False}
+
+    def _forecast(self, body: dict[str, Any]) -> dict[str, Any]:
+        model = self._required(body, "model", "name")
+        data = self._data(body)
+        if data is None:
+            data = self._manifest_data(model)
+        manifest, _ = self.runtime.resolve(model)
+        session = self.runtime.new_session(
+            model,
+            "forecast",
+            source=_compact(data),
+            target=body.get("target"),
+            horizon=body.get("horizon"),
+        )
+        try:
+            result = self.runtime.forecast(
+                model,
+                data,
+                target=body.get("target") or manifest.get("target"),
+                horizon=body.get("horizon"),
+                params=body.get("params") or None,
+                fit=bool(body.get("fit", True)),
+                evaluate_=bool(body.get("evaluate", True)),
+                save=bool(body.get("save", False)),
+                fill=body.get("fill", "interpolate"),
+                freq=body.get("freq"),
+                time_column=body.get("time_column"),
+                include_history=bool(body.get("history", True)),
+                session=session,
+            )
+        finally:
+            self.runtime.finish_session(session)
+        result["session_id"] = session.id
+        return result
+
+    def _train(self, body: dict[str, Any]) -> dict[str, Any]:
+        model = self._required(body, "model", "name")
+        data = self._data(body)
+        if data is None:
+            data = self._manifest_data(model)
+        session = self.runtime.new_session(
+            model,
+            "train",
+            source=_compact(data),
+            target=body.get("target"),
+            horizon=body.get("horizon"),
+        )
+        try:
+            result = self.runtime.train(
+                model,
+                data,
+                target=body.get("target"),
+                horizon=body.get("horizon"),
+                params=body.get("params") or None,
+                holdout=body.get("holdout"),
+                epochs=body.get("epochs"),
+                lr=body.get("lr"),
+                fill=body.get("fill", "interpolate"),
+                freq=body.get("freq"),
+                time_column=body.get("time_column"),
+                save=bool(body.get("save", True)),
+                from_scratch=bool(body.get("from_scratch", True)),
+                session=session,
+            )
+        finally:
+            self.runtime.finish_session(session)
+        result.pop("manifest", None)
+        result["session_id"] = session.id
+        return result
+
+    def _live(self, body: dict[str, Any]) -> None:
+        model = self._required(body, "model", "name")
+        source = self._data(body)
+        if source is None:
+            source = self._manifest_data(model)
+        options = LiveOptions(
+            model=model,
+            source=source,
+            target=body.get("target"),
+            horizon=body.get("horizon"),
+            interval=float(body.get("interval") or 2.0),
+            retrain=bool(body.get("retrain", True)),
+            retrain_interval=float(body.get("retrain_interval") or 0.0),
+            epochs=body.get("epochs"),
+            lr=body.get("lr"),
+            fill=body.get("fill", "interpolate"),
+            freq=body.get("freq"),
+            time_column=body.get("time_column"),
+            save=bool(body.get("save", True)),
+            fit_initial=bool(body.get("fit_initial", True)),
+            emit=body.get("emit", "change"),
+            max_updates=int(body.get("max_updates") or 0),
+            duration=float(body.get("duration") or 0.0),
+        )
+        session = self.runtime.new_session(
+            model,
+            "live",
+            source=_compact(source),
+            target=options.target,
+            horizon=options.horizon,
+        )
+        runner = LiveRunner(self.runtime, options, session=session)
+        self._headers(200, "application/x-ndjson")
+        disconnected = False
+
+        def send(event: dict[str, Any]) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            try:
+                self.wfile.write(json.dumps(event, default=str).encode("utf-8") + b"\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                disconnected = True
+                runner.stop()
+            if event.get("event") == "stopped":
+                runner.stop()
+
+        try:
+            runner.run(send)
+        except (BrokenPipeError, ConnectionResetError):
+            runner.stop()
+        finally:
+            runner.stop()
+
+
+class TFAServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, store: ModelStore | None = None, verbose: bool = False):
+        self.runtime = Runtime(store)
+        handler = type(
+            "BoundTFAHandler", (TFAHandler,), {"runtime": self.runtime, "verbose": verbose}
+        )
+        super().__init__(address, handler)
+
+
+def make_server(
+    host: str = config.DEFAULT_HOST,
+    port: int = config.DEFAULT_PORT,
+    store: ModelStore | None = None,
+    verbose: bool = False,
+) -> TFAServer:
+    return TFAServer((host, int(port)), store=store, verbose=verbose)

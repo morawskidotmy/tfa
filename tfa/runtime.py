@@ -1,0 +1,699 @@
+"""High-level runtime shared by the CLI, TUI and HTTP server."""
+
+from __future__ import annotations
+
+import difflib
+import importlib.util
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from . import catalog, config
+from .data import DataError, SeriesData, load_data
+from .metrics import clean_metrics, evaluate
+from .modelfile import Modelfile, ModelfileError
+from .modelfile import parse as parse_modelfile
+from .models import UnknownModelError, build_engine, resolve_engine_name
+from .models.base import ModelError
+from .models.utils import infer_seasonality
+from .store import ModelNotFound, ModelStore, StoreError, normalize_ref, now_iso
+
+Json = dict[str, Any]
+
+
+class RuntimeError_(RuntimeError):
+    pass
+
+
+@dataclass
+class Session:
+    id: str
+    model: str
+    mode: str
+    source: str = ""
+    target: str | None = None
+    horizon: int | None = None
+    status: str = "running"
+    started_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+    updates: int = 0
+    errors: int = 0
+    message: str = ""
+    stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def touch(self, **fields: Any) -> None:
+        for key, value in fields.items():
+            setattr(self, key, value)
+        self.updated_at = now_iso()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "model": self.model,
+            "mode": self.mode,
+            "source": self.source,
+            "target": self.target,
+            "horizon": self.horizon,
+            "status": self.status,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "updates": self.updates,
+            "errors": self.errors,
+            "message": self.message,
+        }
+
+
+def _timestamp(value: Any) -> Any:
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _round(value: Any, digits: int = 6) -> float:
+    return round(float(value), digits)
+
+
+def _split_targets(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [piece.strip() for piece in str(value).split(",") if piece.strip()]
+
+
+class Runtime:
+    def __init__(self, store: ModelStore | None = None):
+        self.store = store or ModelStore()
+        self.sessions: dict[str, Session] = {}
+        self._session_lock = threading.RLock()
+
+    # ------------------------------------------------------------------
+    # Model resolution
+    # ------------------------------------------------------------------
+    def _lookup(self, ref: str) -> catalog.CatalogModel | None:
+        entry = catalog.resolve(ref)
+        if entry is None and ":" in ref:
+            entry = catalog.resolve(ref.rsplit(":", 1)[0])
+        return entry
+
+    def suggestions(self, ref: str) -> list[str]:
+        universe = [m.id for m in catalog.CATALOG] + list(catalog.ALIASES)
+        return difflib.get_close_matches(ref, universe, n=4, cutoff=0.5)
+
+    def _unknown(self, ref: str) -> UnknownModelError:
+        hints = self.suggestions(ref)
+        suffix = f" Did you mean: {', '.join(hints)}?" if hints else ""
+        return UnknownModelError(f"unknown model {ref!r}.{suffix} Run `tfa catalog` to browse.")
+
+    def resolve(
+        self,
+        ref: str,
+        *,
+        auto_pull: bool = True,
+        params: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> tuple[Json, bool]:
+        """Return ``(manifest, pulled)`` for a model reference."""
+        canonical = self.store.find(ref)
+        if canonical is not None and not force:
+            return self.store.read_manifest(canonical), False
+        entry = self._lookup(ref)
+        if entry is None:
+            raise self._unknown(ref)
+        if not auto_pull:
+            raise ModelNotFound(
+                f"model {ref!r} is not in the local store; run `tfa pull {entry.id}` first"
+            )
+        try:
+            name = normalize_ref(ref)
+        except StoreError:
+            name = normalize_ref(entry.id)
+        merged = {**entry.params, **(params or {})}
+        manifest = self.store.create(
+            name,
+            entry.id,
+            merged,
+            force=force,
+            backend=entry.backend,
+            catalog=entry.id,
+            family=entry.family,
+            display=entry.label,
+            source="catalog",
+        )
+        return manifest, True
+
+    def load_model(
+        self,
+        ref: str,
+        *,
+        params: dict[str, Any] | None = None,
+        auto_pull: bool = True,
+    ):
+        manifest, _ = self.resolve(ref, auto_pull=auto_pull, params=params)
+        engine, manifest = self.store.load_engine(manifest["name"], params)
+        return engine, manifest
+
+    def _fresh_engine(self, manifest: Json, params: dict[str, Any] | None = None):
+        merged = {**(manifest.get("params") or {}), **(params or {})}
+        engine = build_engine(manifest.get("engine") or "auto", merged)
+        return engine
+
+    # ------------------------------------------------------------------
+    # Pull / create / show / list / ps
+    # ------------------------------------------------------------------
+    def pull(self, ref: str, *, force: bool = False) -> Iterator[Json]:
+        entry = self._lookup(ref)
+        if entry is None:
+            raise self._unknown(ref)
+        if self.store.find(ref) and not force:
+            yield {"status": "already present", "model": self.store.find(ref), "success": True}
+            return
+        try:
+            name = normalize_ref(ref)
+        except StoreError:
+            name = normalize_ref(entry.id)
+        yield {"status": "pulling manifest", "model": name, "digest": entry.id}
+        self.store.create(
+            name,
+            entry.id,
+            entry.params,
+            force=force,
+            backend=entry.backend,
+            catalog=entry.id,
+            family=entry.family,
+            display=entry.label,
+            source="catalog",
+        )
+        if entry.backend == "builtin":
+            yield {"status": "success", "model": name, "engine": entry.id, "success": True}
+            return
+        if entry.backend == "hf":
+            if entry.hf_id:
+                yield {
+                    "status": f"registered {entry.hf_id}",
+                    "model": name,
+                    "note": "the checkpoint downloads on the first `tfa run`",
+                }
+            else:
+                yield {
+                    "status": "catalog entry only",
+                    "model": name,
+                    "warning": (
+                        "no public checkpoint is registered for this model; set one with "
+                        "`PARAM hf_id <repo-id>` in a Modelfile or install a matching runtime"
+                    ),
+                }
+            installed = importlib.util.find_spec("transformers") is not None
+            if not installed:
+                yield {
+                    "status": "backend missing",
+                    "model": name,
+                    "warning": "install the foundation-model stack: uv pip install 'tfa[hf]'",
+                }
+        else:
+            extra = entry.requires or entry.backend
+            module = {"neural": "neuralforecast", "stats": "statsforecast", "darts": "darts"}.get(
+                extra, extra
+            )
+            installed = importlib.util.find_spec(module) is not None
+            yield {
+                "status": f"registered {entry.backend} adapter",
+                "model": name,
+                "warning": None
+                if installed
+                else f"install the backend with: uv pip install 'tfa[{extra}]'",
+            }
+        yield {"status": "success", "model": name, "success": True}
+
+    def create(
+        self,
+        name: str,
+        modelfile_text: str,
+        *,
+        data: Any = None,
+        target: str | None = None,
+        horizon: int | None = None,
+        params: dict[str, Any] | None = None,
+        force: bool = False,
+        train: bool = True,
+        base_dir: str | None = None,
+    ) -> Json:
+        recipe = parse_modelfile(modelfile_text, base_dir=base_dir)
+        entry = self._lookup(recipe.base)
+        if entry is None:
+            raise self._unknown(recipe.base)
+        merged = {**entry.params, **recipe.params, **(params or {})}
+        name = normalize_ref(name)
+        manifest = self.store.create(
+            name,
+            entry.id,
+            merged,
+            force=force,
+            backend=entry.backend,
+            catalog=entry.id,
+            family=entry.family,
+            display=entry.label,
+            source="modelfile",
+            modelfile=recipe.raw,
+        )
+        model_path = self.store.path_for(name)
+        (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
+
+        source = data if data is not None else recipe.train
+        result: Json = {"manifest": manifest}
+        if train and source is not None:
+            trained = self.train(
+                name,
+                source,
+                target=target or recipe.target,
+                horizon=horizon or recipe.horizon,
+                params=None,
+                fill=recipe.fill or "interpolate",
+                freq=recipe.freq,
+                save=True,
+                from_scratch=True,
+            )
+            result.update(trained)
+        return result
+
+    def show(self, ref: str) -> Json:
+        manifest, _ = self.resolve(ref, auto_pull=False)
+        info: Json = {"manifest": manifest}
+        try:
+            engine, _ = self.store.load_engine(manifest["name"])
+            info["engine"] = engine.describe()
+        except Exception as exc:  # noqa: BLE001 - show should remain useful offline
+            info["engine"] = {"error": str(exc)}
+        modelfile = self.store.path_for(manifest["name"]) / "Modelfile"
+        if modelfile.is_file():
+            info["modelfile"] = modelfile.read_text(encoding="utf-8")
+        return info
+
+    def list(self) -> list[Json]:
+        return self.store.list()
+
+    def delete(self, ref: str) -> str:
+        resolved = self.store.find(ref)
+        if resolved is None:
+            raise ModelNotFound(f"model {ref!r} not found")
+        self.store.delete(resolved)
+        return resolved
+
+    def copy(self, source: str, destination: str) -> str:
+        return self.store.copy(source, destination)
+
+    def ps(self) -> list[Json]:
+        with self._session_lock:
+            sessions = sorted(self.sessions.values(), key=lambda s: s.started_at, reverse=True)
+            return [session.as_dict() for session in sessions[:50]]
+
+    def new_session(self, model: str, mode: str, **fields: Any) -> Session:
+        session = Session(id=uuid.uuid4().hex[:12], model=model, mode=mode, **fields)
+        with self._session_lock:
+            self.sessions[session.id] = session
+        return session
+
+    def finish_session(self, session: Session, status: str = "done", message: str = "") -> None:
+        session.touch(status=status, message=message)
+        with self._session_lock:
+            if len(self.sessions) > 100:
+                finished = [s for s in self.sessions.values() if s.status != "running"]
+                for stale in sorted(finished, key=lambda s: s.started_at)[: len(finished) - 50]:
+                    self.sessions.pop(stale.id, None)
+
+    @contextmanager
+    def session(self, model: str, mode: str, **fields: Any) -> Iterator[Session]:
+        session = self.new_session(model, mode, **fields)
+        try:
+            yield session
+        except Exception:
+            self.finish_session(session, status="error")
+            raise
+        else:
+            self.finish_session(session, status="done")
+
+    # ------------------------------------------------------------------
+    # Forecasting
+    # ------------------------------------------------------------------
+    def _targets(
+        self, series: SeriesData, target: str | None, manifest: Json | None = None
+    ) -> list[str]:
+        requested = target or (manifest or {}).get("target")
+        if requested in (None, ""):
+            return [series.targets[0]]
+        if str(requested).lower() == "all":
+            return list(series.targets)
+        names = _split_targets(str(requested))
+        missing = [name for name in names if name not in series.frame.columns]
+        if missing:
+            raise DataError(
+                f"target(s) {missing} not found; available: {list(series.frame.columns)}"
+            )
+        return names
+
+    def _history(self, series: SeriesData, target: str, limit: int = 64) -> Json:
+        values = series.frame[target].to_numpy(dtype=float)
+        index = series.frame.index
+        take = min(limit, len(values))
+        return {
+            "timestamps": [_timestamp(v) for v in index[-take:]],
+            "values": [_round(v) for v in values[-take:]],
+        }
+
+    def forecast(
+        self,
+        model: str,
+        data: Any,
+        *,
+        target: str | None = None,
+        horizon: int | None = None,
+        params: dict[str, Any] | None = None,
+        fit: bool = True,
+        evaluate_: bool = True,
+        save: bool = False,
+        fill: str = "interpolate",
+        freq: str | None = None,
+        time_column: str | None = None,
+        include_history: bool = True,
+        session: Session | None = None,
+    ) -> Json:
+        series = (
+            data
+            if isinstance(data, SeriesData)
+            else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+        )
+        manifest, pulled = self.resolve(model, auto_pull=True, params=params)
+        ref = manifest["name"]
+        targets = self._targets(series, target, manifest)
+        horizon = int(horizon or manifest.get("horizon") or config.DEFAULT_HORIZON)
+        if horizon <= 0:
+            raise RuntimeError_("horizon must be positive")
+
+        results: list[Json] = []
+        saved = False
+        for column in targets:
+            y = series.values(column)
+            engine, man = self.store.load_engine(ref, params)
+            catalog_entry = self._lookup(man.get("catalog") or man.get("engine") or ref)
+            if catalog_entry is not None and catalog_entry.backend != "builtin":
+                engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
+                if series.freq:
+                    engine.params["freq"] = series.freq
+            season = int(engine.params.get("seasonality") or 0) or infer_seasonality(y)
+            eval_metrics: Json = {}
+            if evaluate_ and len(y) >= 16:
+                test_n = int(min(max(2, horizon), max(2, len(y) // 4)))
+                if len(y) - test_n >= 8:
+                    try:
+                        probe = self._fresh_engine(man, params)
+                        if catalog_entry is not None and catalog_entry.backend != "builtin":
+                            probe.params["horizon"] = test_n
+                        probe.fit(y[:-test_n])
+                        pred = probe.predict(test_n).mean
+                        eval_metrics = clean_metrics(
+                            evaluate(y[:-test_n], y[-test_n:], pred, season)
+                        )
+                    except Exception:  # noqa: BLE001 - evaluation must not break inference
+                        eval_metrics = {}
+            if fit or not engine.is_fitted:
+                engine.fit(y)
+            forecast = engine.predict(horizon)
+            future = series.future_index(horizon)
+            records = []
+            for i in range(horizon):
+                records.append(
+                    {
+                        "timestamp": _timestamp(future[i]) if i < len(future) else i + 1,
+                        "value": _round(forecast.mean[i]),
+                        "lower80": _round(forecast.lower80[i])
+                        if forecast.lower80 is not None
+                        else None,
+                        "upper80": _round(forecast.upper80[i])
+                        if forecast.upper80 is not None
+                        else None,
+                        "lower95": _round(forecast.lower95[i])
+                        if forecast.lower95 is not None
+                        else None,
+                        "upper95": _round(forecast.upper95[i])
+                        if forecast.upper95 is not None
+                        else None,
+                    }
+                )
+            engine_info = engine.describe()
+            result: Json = {
+                "model": ref,
+                "engine": man.get("engine"),
+                "backend": man.get("backend", "builtin"),
+                "catalog": man.get("catalog"),
+                "target": column,
+                "horizon": horizon,
+                "freq": series.freq,
+                "source": series.source,
+                "pulled": pulled,
+                "forecast": records,
+                "values": [record["value"] for record in records],
+                "metrics": eval_metrics,
+                "data": series.summary(),
+                "engine_info": engine_info,
+                "warnings": series.warnings,
+                "trained_at": man.get("trained_at"),
+            }
+            if include_history:
+                result["history"] = self._history(series, column)
+            if save and len(targets) == 1:
+                self.store.save_engine(ref, engine)
+                self.store.update(
+                    ref,
+                    params=engine.params,
+                    horizon=horizon,
+                    target=column,
+                    freq=series.freq,
+                    data={
+                        "source": series.source,
+                        "rows": series.n,
+                        "span": series.span,
+                        "freq": series.freq,
+                        "target": column,
+                    },
+                    metrics=eval_metrics,
+                    trained_at=now_iso(),
+                    runs=int(man.get("runs") or 0) + 1,
+                )
+                saved = True
+            results.append(result)
+            if session is not None:
+                session.touch(
+                    updates=session.updates + 1,
+                    target=column,
+                    horizon=horizon,
+                    message=f"forecast {column} +{horizon}",
+                )
+
+        if len(results) == 1:
+            result = results[0]
+        else:
+            result = {
+                "model": ref,
+                "engine": manifest.get("engine"),
+                "backend": manifest.get("backend", "builtin"),
+                "horizon": horizon,
+                "freq": series.freq,
+                "source": series.source,
+                "results": results,
+                "targets": targets,
+                "data": series.summary(),
+                "warnings": series.warnings,
+            }
+        result["saved"] = saved
+        return result
+
+    # ------------------------------------------------------------------
+    # Training / fine-tuning
+    # ------------------------------------------------------------------
+    def train(
+        self,
+        model: str,
+        data: Any,
+        *,
+        target: str | None = None,
+        horizon: int | None = None,
+        params: dict[str, Any] | None = None,
+        holdout: float | int | None = None,
+        epochs: int | None = None,
+        lr: float | None = None,
+        fill: str = "interpolate",
+        freq: str | None = None,
+        time_column: str | None = None,
+        save: bool = True,
+        from_scratch: bool = True,
+        session: Session | None = None,
+    ) -> Json:
+        series = (
+            data
+            if isinstance(data, SeriesData)
+            else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+        )
+        manifest, pulled = self.resolve(model, auto_pull=True, params=params)
+        ref = manifest["name"]
+        targets = self._targets(series, target, manifest)
+        if len(targets) != 1:
+            raise DataError(
+                "training one model state requires a single target; pass --target <column>"
+            )
+        column = targets[0]
+        y = series.values(column)
+        horizon = int(horizon or manifest.get("horizon") or config.DEFAULT_HORIZON)
+        if epochs is not None:
+            params = {**(params or {}), "epochs": int(epochs)}
+        if lr is not None:
+            params = {**(params or {}), "lr": float(lr)}
+
+        catalog_entry = self._lookup(manifest.get("catalog") or manifest.get("engine") or ref)
+        is_adapter = catalog_entry is not None and catalog_entry.backend != "builtin"
+        season = int((params or {}).get("seasonality") or 0) or infer_seasonality(y)
+
+        n = len(y)
+        if holdout is None:
+            test_n = int(max(2, min(horizon, max(2, n // 3))))
+        elif isinstance(holdout, float) and 0 < holdout < 1:
+            test_n = int(round(n * holdout))
+        else:
+            test_n = int(holdout)
+        test_n = max(1, min(test_n, max(1, n - 8)))
+        metrics: Json = {}
+        if n >= 16 and test_n >= 2 and n - test_n >= 8:
+            probe = self._fresh_engine(manifest, params)
+            if is_adapter:
+                probe.params["horizon"] = test_n
+                if series.freq:
+                    probe.params["freq"] = series.freq
+            try:
+                probe.fit(y[:-test_n])
+                pred = probe.predict(test_n).mean
+                metrics = clean_metrics(evaluate(y[:-test_n], y[-test_n:], pred, season))
+                metrics["holdout"] = float(test_n)
+            except Exception as exc:  # noqa: BLE001 - keep training robust
+                metrics = {"error": str(exc)[:300]}
+
+        if from_scratch:
+            engine = self._fresh_engine(manifest, params)
+        else:
+            engine, _ = self.store.load_engine(ref)
+            if params:
+                engine.params.update(params)
+        if is_adapter:
+            engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
+            if series.freq:
+                engine.params["freq"] = series.freq
+        if from_scratch or not engine.is_fitted:
+            if epochs is not None:
+                engine.params["epochs"] = int(epochs)
+            engine.fit(y)
+        else:
+            engine.finetune(y, epochs=epochs, lr=lr)
+        forecast = engine.predict(horizon)
+        future = series.future_index(horizon)
+        preview = []
+        for i in range(horizon):
+            preview.append(
+                {
+                    "timestamp": _timestamp(future[i]) if i < len(future) else i + 1,
+                    "value": _round(forecast.mean[i]),
+                    "lower80": _round(forecast.lower80[i])
+                    if forecast.lower80 is not None
+                    else None,
+                    "upper80": _round(forecast.upper80[i])
+                    if forecast.upper80 is not None
+                    else None,
+                    "lower95": _round(forecast.lower95[i])
+                    if forecast.lower95 is not None
+                    else None,
+                    "upper95": _round(forecast.upper95[i])
+                    if forecast.upper95 is not None
+                    else None,
+                }
+            )
+
+        trained_at = now_iso()
+        data_summary = {
+            "source": series.source,
+            "rows": series.n,
+            "span": series.span,
+            "freq": series.freq,
+            "target": column,
+        }
+        if save:
+            manifest = self.store.save_engine(ref, engine, save_state=not is_adapter)
+            manifest = self.store.update(
+                ref,
+                params=engine.params,
+                horizon=horizon,
+                target=column,
+                freq=series.freq,
+                data=data_summary,
+                metrics=metrics,
+                trained_at=trained_at,
+                runs=int(manifest.get("runs") or 0) + 1,
+            )
+        if session is not None:
+            session.touch(
+                updates=session.updates + 1,
+                target=column,
+                horizon=horizon,
+                message=f"trained {column}",
+            )
+        return {
+            "model": ref,
+            "engine": manifest.get("engine"),
+            "backend": manifest.get("backend", "builtin"),
+            "catalog": manifest.get("catalog"),
+            "target": column,
+            "horizon": horizon,
+            "freq": series.freq,
+            "source": series.source,
+            "pulled": pulled,
+            "metrics": metrics,
+            "data": series.summary(),
+            "train_rows": n,
+            "holdout": test_n,
+            "forecast": preview,
+            "params": engine.params,
+            "trained_at": trained_at,
+            "manifest": manifest,
+            "warnings": series.warnings,
+        }
+
+    def inspect_data(self, source: Any, **kwargs: Any) -> Json:
+        series = load_data(source, **kwargs)
+        head = series.frame.head(5)
+        return {
+            **series.summary(),
+            "columns": list(series.frame.columns),
+            "targets": series.targets,
+            "head": [
+                {
+                    "timestamp": _timestamp(idx),
+                    **{col: _round(row[col]) for col in series.frame.columns},
+                }
+                for idx, row in head.iterrows()
+            ],
+            "missing": int(series.frame.isna().sum().sum()),
+        }
+
+
+__all__ = [
+    "DataError",
+    "Modelfile",
+    "ModelfileError",
+    "ModelError",
+    "Runtime",
+    "RuntimeError_",
+    "Session",
+    "resolve_engine_name",
+]

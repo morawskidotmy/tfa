@@ -1,0 +1,347 @@
+"""Local model store — manifests, weights and Modelfiles under ``~/.tfa``."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import config
+from .models import build_engine
+
+_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[a-z0-9._-]+)?$", re.IGNORECASE)
+
+
+class StoreError(RuntimeError):
+    pass
+
+
+class ModelNotFound(StoreError):
+    pass
+
+
+class ModelExists(StoreError):
+    pass
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    return str(value)
+
+
+def split_ref(ref: str) -> tuple[str, str]:
+    ref = str(ref).strip()
+    if not ref:
+        raise StoreError("model name cannot be empty")
+    name, sep, tag = ref.rpartition(":")
+    if not sep or "/" in tag or not tag:
+        return ref, "latest"
+    return name, tag
+
+
+def normalize_ref(ref: str) -> str:
+    name, tag = split_ref(ref)
+    name = name.strip().strip("/")
+    if not name:
+        raise StoreError("model name cannot be empty")
+    if name.startswith(".") or ".." in Path(name).parts:
+        raise StoreError(f"invalid model name {ref!r}")
+    if not _REF_RE.match(name):
+        raise StoreError(
+            f"invalid model name {ref!r}; use letters, digits, '.', '_', '-' and optional ':tag'"
+        )
+    if not re.fullmatch(r"[a-z0-9._-]+", tag, re.IGNORECASE):
+        raise StoreError(f"invalid tag in {ref!r}")
+    return f"{name}:{tag}"
+
+
+def _display_name(ref: str) -> str:
+    return ref
+
+
+class ModelStore:
+    def __init__(self, root: Path | str | None = None):
+        self.root = Path(root) if root is not None else config.models_dir()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._mutex = threading.RLock()
+
+    # -- paths -------------------------------------------------------------
+    def path_for(self, ref: str) -> Path:
+        name, tag = split_ref(normalize_ref(ref))
+        path = (self.root / name / tag).resolve()
+        root = self.root.resolve()
+        if root not in path.parents and path != root:
+            raise StoreError(f"model path escapes the store: {ref!r}")
+        return path
+
+    def exists(self, ref: str) -> bool:
+        try:
+            return (self.path_for(ref) / "manifest.json").is_file()
+        except StoreError:
+            return False
+
+    def find(self, ref: str) -> str | None:
+        """Resolve a case-insensitive reference to a canonical ``name:tag``."""
+        try:
+            canonical = normalize_ref(ref)
+        except StoreError:
+            return None
+        if self.exists(canonical):
+            return canonical
+        name, tag = split_ref(canonical)
+        for manifest in self.list():
+            if manifest.get("name", "").lower() == canonical.lower():
+                return manifest["name"]
+        for manifest in self.list():
+            m_name, m_tag = split_ref(manifest.get("name", ""))
+            if m_name.lower() == name.lower() and m_tag.lower() == tag.lower():
+                return manifest["name"]
+        return None
+
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        with self._mutex:
+            yield
+
+    # -- manifests ---------------------------------------------------------
+    def list(self) -> list[dict[str, Any]]:
+        manifests: list[dict[str, Any]] = []
+        for path in self.root.rglob("manifest.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or "name" not in data:
+                continue
+            data["_path"] = str(path.parent)
+            data["size"] = self._dir_size(path.parent)
+            manifests.append(data)
+        manifests.sort(key=lambda item: item.get("modified_at", ""), reverse=True)
+        return manifests
+
+    def read_manifest(self, ref: str) -> dict[str, Any]:
+        path = self.path_for(ref) / "manifest.json"
+        if not path.is_file():
+            raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
+        manifest.setdefault("name", normalize_ref(ref))
+        manifest["_path"] = str(path.parent)
+        manifest["size"] = self._dir_size(path.parent)
+        return manifest
+
+    def write_manifest(self, ref: str, manifest: dict[str, Any]) -> dict[str, Any]:
+        ref = normalize_ref(ref)
+        path = self.path_for(ref)
+        path.mkdir(parents=True, exist_ok=True)
+        manifest = dict(manifest)
+        manifest["name"] = ref
+        manifest.setdefault("version", config.MODEL_SCHEMA_VERSION)
+        manifest.setdefault("created_at", now_iso())
+        manifest["modified_at"] = now_iso()
+        manifest.pop("_path", None)
+        manifest.pop("size", None)
+        tmp = path / "manifest.json.tmp"
+        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path / "manifest.json")
+        return manifest
+
+    # -- lifecycle ---------------------------------------------------------
+    def create(
+        self,
+        ref: str,
+        engine: str,
+        params: dict[str, Any] | None = None,
+        *,
+        force: bool = False,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        ref = normalize_ref(ref)
+        with self.lock():
+            if self.exists(ref):
+                if not force:
+                    raise ModelExists(f"model {ref!r} already exists (use --force to overwrite)")
+                shutil.rmtree(self.path_for(ref))
+            manifest = {
+                "name": ref,
+                "engine": engine,
+                "params": _jsonable(params or {}),
+                "created_at": now_iso(),
+                "modified_at": now_iso(),
+                "trained_at": None,
+                "metrics": {},
+                "data": {},
+                "state": {},
+                "state_file": None,
+                "runs": 0,
+                **extra,
+            }
+            return self.write_manifest(ref, manifest)
+
+    def delete(self, ref: str) -> None:
+        with self.lock():
+            resolved = self.find(ref)
+            if resolved is None:
+                raise ModelNotFound(f"model {ref!r} not found")
+            shutil.rmtree(self.path_for(resolved))
+
+    def copy(self, source: str, destination: str) -> str:
+        with self.lock():
+            src = self.find(source)
+            if src is None:
+                raise ModelNotFound(f"model {source!r} not found")
+            dst = normalize_ref(destination)
+            if self.exists(dst):
+                raise ModelExists(f"model {dst!r} already exists")
+            shutil.copytree(self.path_for(src), self.path_for(dst))
+            manifest = self.read_manifest(dst)
+            manifest["name"] = dst
+            manifest["created_at"] = now_iso()
+            manifest.pop("_path", None)
+            manifest.pop("size", None)
+            self.write_manifest(dst, manifest)
+            return dst
+
+    def update(self, ref: str, **fields: Any) -> dict[str, Any]:
+        with self.lock():
+            resolved = self.find(ref)
+            if resolved is None:
+                raise ModelNotFound(f"model {ref!r} not found")
+            manifest = self.read_manifest(resolved)
+            manifest.pop("_path", None)
+            manifest.pop("size", None)
+            for key, value in fields.items():
+                manifest[key] = _jsonable(value)
+            return self.write_manifest(resolved, manifest)
+
+    # -- engine state ------------------------------------------------------
+    def save_engine(
+        self,
+        ref: str,
+        engine,
+        *,
+        update_manifest: bool = True,
+        save_state: bool = True,
+    ) -> dict[str, Any]:
+        with self.lock():
+            resolved = self.find(ref) or normalize_ref(ref)
+            path = self.path_for(resolved)
+            path.mkdir(parents=True, exist_ok=True)
+            manifest = (
+                self.read_manifest(resolved)
+                if self.exists(resolved)
+                else {
+                    "name": resolved,
+                    "engine": engine.name,
+                    "params": _jsonable(engine.params),
+                    "created_at": now_iso(),
+                }
+            )
+            manifest.pop("_path", None)
+            manifest.pop("size", None)
+            arrays: dict[str, np.ndarray] = {}
+            scalars: dict[str, Any] = {}
+            if save_state:
+                for key, value in engine.to_state().items():
+                    if isinstance(value, np.ndarray):
+                        arrays[key] = np.asarray(value)
+                    else:
+                        scalars[key] = _jsonable(value)
+                manifest["state"] = scalars
+                manifest["state_file"] = "weights.npz" if arrays else None
+                if arrays:
+                    tmp = path / "weights.npz.tmp"
+                    with tmp.open("wb") as handle:
+                        np.savez_compressed(handle, **arrays)
+                    os.replace(tmp, path / "weights.npz")
+                else:
+                    weights = path / "weights.npz"
+                    if weights.exists():
+                        weights.unlink()
+            else:
+                manifest["state"] = {}
+                manifest["state_file"] = None
+            manifest["engine"] = manifest.get("engine") or engine.name
+            manifest["params"] = _jsonable(engine.params)
+            if update_manifest:
+                manifest["trained_at"] = manifest.get("trained_at") or now_iso()
+                manifest = self.write_manifest(resolved, manifest)
+            else:
+                manifest["modified_at"] = now_iso()
+                manifest["size"] = self._dir_size(path)
+            return manifest
+
+    def load_engine(self, ref: str, params: dict[str, Any] | None = None):
+        resolved = self.find(ref)
+        if resolved is None:
+            raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
+        manifest = self.read_manifest(resolved)
+        engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"
+        effective = dict(manifest.get("params") or {})
+        if params:
+            effective.update(params)
+        engine = build_engine(engine_name, effective)
+        state: dict[str, Any] = dict(manifest.get("state") or {})
+        state_file = manifest.get("state_file")
+        if state_file and not params:
+            weights = self.path_for(resolved) / state_file
+            if weights.is_file():
+                try:
+                    with np.load(weights, allow_pickle=False) as data:
+                        for key in data.files:
+                            state[key] = data[key]
+                except (OSError, ValueError) as exc:
+                    raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
+        if state and not params:
+            engine.load_state(state)
+        return engine, manifest
+
+    def set_engine_params(self, ref: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self.update(ref, params=params)
+
+    # -- misc --------------------------------------------------------------
+    def size(self, ref: str) -> int:
+        resolved = self.find(ref)
+        if resolved is None:
+            raise ModelNotFound(f"model {ref!r} not found")
+        return self._dir_size(self.path_for(resolved))
+
+    def _dir_size(self, path: Path) -> int:
+        total = 0
+        try:
+            for item in path.rglob("*"):
+                if item.is_file():
+                    total += item.stat().st_size
+        except OSError:
+            pass
+        return total
+
+    def __len__(self) -> int:
+        return len(self.list())
+
+    def __repr__(self) -> str:
+        return f"ModelStore(root={self.root!s}, models={len(self)})"

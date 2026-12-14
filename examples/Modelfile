@@ -1,0 +1,15 @@
+# Example recipe: seasonal Holt-Winters on the airline passengers dataset.
+# Build it with: tfa create airline -f examples/Modelfile
+
+FROM holt_winters
+
+PARAM seasonality 12
+PARAM seasonal mul
+PARAM damped false
+
+TARGET passengers
+HORIZON 12
+FREQ MS
+FILL interpolate
+
+TRAIN airline.csv

@@ -1,0 +1,666 @@
+"""Automatic data loading, schema detection and time-series normalisation."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import numpy as np
+import pandas as pd
+
+TARGET_HINTS = (
+    "value",
+    "y",
+    "target",
+    "sales",
+    "demand",
+    "count",
+    "load",
+    "price",
+    "close",
+    "open",
+    "high",
+    "low",
+    "volume",
+    "amount",
+    "usage",
+    "traffic",
+    "temperature",
+    "temp",
+    "consumption",
+    "revenue",
+    "visits",
+    "users",
+    "qty",
+    "quantity",
+    "metric",
+    "observation",
+)
+
+TIME_NAMES = {
+    "time",
+    "timestamp",
+    "date",
+    "datetime",
+    "ds",
+    "ts",
+    "period",
+    "index",
+    "created_at",
+    "event_time",
+    "observed_at",
+}
+
+
+class DataError(ValueError):
+    pass
+
+
+@dataclass
+class SeriesData:
+    frame: pd.DataFrame
+    targets: list[str]
+    time_col: str | None = None
+    freq: str | None = None
+    source: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def index(self) -> pd.Index:
+        return self.frame.index
+
+    @property
+    def n(self) -> int:
+        return int(len(self.frame))
+
+    @property
+    def span(self) -> str:
+        if not self.n:
+            return "empty"
+        first, last = self.frame.index[0], self.frame.index[-1]
+        return f"{_fmt_index(first)} → {_fmt_index(last)}"
+
+    def values(self, target: str | None = None) -> np.ndarray:
+        if target is None:
+            target = self.targets[0]
+        if target not in self.frame.columns:
+            raise DataError(f"target {target!r} not in {list(self.frame.columns)}")
+        return self.frame[target].to_numpy(dtype=float)
+
+    def future_index(self, horizon: int) -> pd.Index:
+        if not self.n:
+            return pd.RangeIndex(horizon)
+        last = self.frame.index[-1]
+        if isinstance(self.frame.index, pd.DatetimeIndex) and self.freq:
+            try:
+                offset = pd.tseries.frequencies.to_offset(self.freq)
+                index = pd.date_range(start=last, periods=horizon + 1, freq=offset)
+                index = index[index > last][:horizon]
+                if len(index) == horizon:
+                    return index
+            except (ValueError, TypeError):
+                pass
+            try:
+                offset = pd.tseries.frequencies.to_offset(self.freq)
+                index = pd.DatetimeIndex([last + offset * (i + 1) for i in range(horizon)])
+                return index
+            except (ValueError, TypeError):
+                pass
+        if isinstance(last, (int, np.integer)):
+            return pd.Index(np.arange(int(last) + 1, int(last) + horizon + 1))
+        if isinstance(last, pd.Timestamp):
+            return pd.date_range(start=last, periods=horizon + 1, freq="D")[1:]
+        return pd.RangeIndex(horizon)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "rows": self.n,
+            "targets": self.targets,
+            "time_column": self.time_col,
+            "freq": self.freq,
+            "span": self.span,
+            "warnings": self.warnings,
+            **self.meta,
+        }
+
+
+def _fmt_index(value: Any) -> str:
+    if isinstance(value, pd.Timestamp):
+        return (
+            value.isoformat(sep=" ")
+            if value.time() != pd.Timestamp(0).time()
+            else value.date().isoformat()
+        )
+    return str(value)
+
+
+def normalize_freq(freq: str | None) -> str | None:
+    if not freq:
+        return None
+    mapping = {
+        "H": "h",
+        "T": "min",
+        "S": "s",
+        "L": "ms",
+        "M": "ME",
+        "Q": "QE",
+        "Y": "YE",
+        "A": "YE",
+        "BM": "BME",
+        "BQ": "BQE",
+        "BA": "BYE",
+    }
+    text = str(freq).strip()
+    if text in mapping:
+        text = mapping[text]
+    try:
+        return pd.tseries.frequencies.to_offset(text).freqstr
+    except (ValueError, TypeError):
+        raise DataError(f"invalid frequency {freq!r}") from None
+
+
+def _freq_from_delta(seconds: float) -> str:
+    if seconds <= 0:
+        return "s"
+    if seconds < 1:
+        return f"{max(1, round(seconds * 1000))}ms"
+    if seconds < 60:
+        return f"{max(1, round(seconds))}s"
+    if seconds < 3600:
+        return f"{max(1, round(seconds / 60))}min"
+    if seconds < 86400:
+        return f"{max(1, round(seconds / 3600))}h"
+    if seconds < 6.5 * 86400:
+        return f"{max(1, round(seconds / 86400))}D"
+    if seconds < 27 * 86400:
+        return f"{max(1, round(seconds / (7 * 86400)))}W"
+    if seconds < 200 * 86400:
+        return "MS"
+    if seconds < 500 * 86400:
+        return "QS"
+    return "YS"
+
+
+def _deltas_seconds(index: pd.DatetimeIndex) -> np.ndarray:
+    """Unit-safe positive deltas between consecutive timestamps."""
+    unit = getattr(index, "unit", "ns")
+    factor = {"ns": 1e9, "us": 1e6, "ms": 1e3, "s": 1.0}.get(str(unit), 1e9)
+    deltas = np.diff(index.asi8) / factor
+    return deltas[deltas > 0]
+
+
+def infer_freq(index: pd.Index) -> str | None:
+    if not isinstance(index, pd.DatetimeIndex) or len(index) < 2:
+        return None
+    deltas = _deltas_seconds(index)
+    if deltas.size == 0:
+        return None
+    median = float(np.median(deltas))
+    if median <= 0:
+        return None
+    freq = _freq_from_delta(median)
+    # Snap month/quarter/year boundaries to the observed phase.
+    if freq in {"MS", "ME"}:
+        median_day = float(np.median(index.day))
+        if median_day >= 25:
+            freq = "ME"
+        elif median_day <= 3:
+            freq = "MS"
+    return normalize_freq(freq)
+
+
+def _parse_times(series: pd.Series) -> pd.Series | None:
+    name = str(series.name or "").strip().lower()
+    if pd.api.types.is_numeric_dtype(series):
+        if name not in TIME_NAMES:
+            return None
+        values = pd.to_numeric(series, errors="coerce")
+        finite = values.dropna()
+        if finite.empty:
+            return None
+        median = float(finite.abs().median())
+        if median > 1e11:
+            parsed = pd.to_datetime(values.astype("Int64"), unit="ms", errors="coerce")
+        elif median > 1e8:
+            parsed = pd.to_datetime(values.astype("Int64"), unit="s", errors="coerce")
+        else:
+            return None
+        if parsed.notna().mean() >= 0.8:
+            return parsed
+        return None
+    text = series.astype(str).str.strip()
+    if not len(text):
+        return None
+    parsed = pd.to_datetime(text, errors="coerce", format="mixed")
+    if parsed.notna().mean() >= 0.8:
+        return parsed
+    return None
+
+
+def _numeric(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype(float)
+    return pd.to_numeric(series, errors="coerce")
+
+
+def _pick_target(frame: pd.DataFrame, explicit: str | None) -> list[str]:
+    if explicit:
+        raw = [piece.strip() for piece in str(explicit).split(",") if piece.strip()]
+        if raw == ["all"]:
+            numeric = [str(c) for c in frame.columns if _numeric(frame[c]).notna().mean() >= 0.5]
+            if not numeric:
+                raise DataError("no numeric columns available as targets")
+            return numeric
+        picks: list[str] = []
+        for piece in raw:
+            if piece in frame.columns:
+                picks.append(piece)
+                continue
+            matches = [c for c in frame.columns if str(c).lower() == piece.lower()]
+            if matches:
+                picks.append(matches[0])
+                continue
+            raise DataError(
+                f"target column {piece!r} not found; available columns: {list(frame.columns)}"
+            )
+        return picks
+
+    numeric_cols = [c for c in frame.columns if _numeric(frame[c]).notna().mean() >= 0.5]
+    if not numeric_cols:
+        raise DataError(
+            "no numeric value column found; pass --target with the column that holds the values"
+        )
+    preferred = [c for c in numeric_cols if str(c).strip().lower() in TARGET_HINTS]
+    if preferred:
+        return [preferred[0]]
+    # Drop obvious row-id columns.
+    filtered = []
+    for c in numeric_cols:
+        name = str(c).strip().lower()
+        values = _numeric(frame[c]).dropna()
+        if name in {"id", "index", "idx", "row", "row_id"} and values.is_monotonic_increasing:
+            continue
+        filtered.append(c)
+    return filtered or numeric_cols[-1:]
+
+
+def _read_csv_text(text: str, delimiter: str | None = None) -> pd.DataFrame:
+    sep = delimiter or None
+    last_error: Exception | None = None
+    for engine in ("python", "c"):
+        try:
+            return pd.read_csv(
+                io.StringIO(text),
+                sep=sep,
+                engine=engine,
+                skipinitialspace=True,
+                on_bad_lines="skip" if engine == "python" else "warn",
+            )
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+    raise DataError(f"could not parse CSV: {last_error}")
+
+
+def _read_json_text(text: str) -> pd.DataFrame:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise DataError(f"invalid JSON: {exc}") from exc
+    return _payload_frame(payload)
+
+
+def _read_jsonl_text(text: str) -> pd.DataFrame:
+    records = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise DataError(f"invalid JSONL: {exc}") from exc
+    if not records:
+        raise DataError("empty JSONL payload")
+    return _payload_frame(records)
+
+
+def _payload_frame(payload: Any) -> pd.DataFrame:
+    if isinstance(payload, pd.DataFrame):
+        return payload.copy()
+    if isinstance(payload, pd.Series):
+        return payload.to_frame(name=payload.name or "value")
+    if isinstance(payload, dict):
+        if "csv" in payload and isinstance(payload["csv"], str):
+            return _read_csv_text(payload["csv"])
+        if "records" in payload and isinstance(payload["records"], list):
+            return pd.DataFrame(payload["records"])
+        if "data" in payload and "values" not in payload:
+            return _payload_frame(payload["data"])
+        if "values" in payload:
+            values = payload["values"]
+            timestamps = payload.get("timestamps") or payload.get("time") or payload.get("index")
+            target_name = str(payload.get("target") or payload.get("name") or "value")
+            if isinstance(values, dict):
+                return pd.DataFrame(values)
+            frame = pd.DataFrame({target_name: list(values)})
+            if timestamps is not None:
+                frame.insert(0, payload.get("time_column") or "timestamp", list(timestamps))
+            return frame
+        try:
+            return pd.DataFrame(payload)
+        except ValueError as exc:
+            raise DataError(f"cannot turn JSON object into a table: {exc}") from exc
+    if isinstance(payload, list):
+        if not payload:
+            raise DataError("empty data payload")
+        if all(isinstance(item, dict) for item in payload):
+            return pd.DataFrame(payload)
+        if all(isinstance(item, (list, tuple)) for item in payload):
+            return pd.DataFrame(payload)
+        return pd.DataFrame({"value": payload})
+    raise DataError(f"unsupported data payload of type {type(payload).__name__}")
+
+
+def _download(url: str) -> tuple[bytes, str]:
+    request = urllib.request.Request(url, headers={"User-Agent": "tfa/0.1"})
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - user supplied
+        return response.read(), response.headers.get_content_type()
+
+
+def _read_source(source: Any, delimiter: str | None) -> tuple[pd.DataFrame, str, str]:
+    """Return (frame, source label, suffix)."""
+    if isinstance(source, pd.DataFrame):
+        return source.copy(), "dataframe", ".csv"
+    if isinstance(source, pd.Series):
+        return source.to_frame(name=source.name or "value"), "series", ".csv"
+    if (
+        isinstance(source, dict)
+        and "source" in source
+        and not any(k in source for k in ("values", "csv", "data"))
+    ):
+        return _read_source(source["source"], delimiter)
+    if isinstance(source, (list, tuple, dict)):
+        return _payload_frame(source), "inline", ".json"
+    if isinstance(source, Path):
+        source = str(source)
+    if not isinstance(source, str):
+        raise DataError(f"unsupported source type {type(source).__name__}")
+
+    text_source = source
+    if text_source == "-":
+        import sys
+
+        text = sys.stdin.read()
+        return _read_csv_text(text, delimiter), "stdin", ".csv"
+    if source.startswith(("http://", "https://")):
+        raw, content_type = _download(source)
+        text = raw.decode("utf-8", errors="replace")
+        suffix = Path(urlparse(source).path).suffix.lower()
+        if not suffix:
+            suffix = ".csv" if "csv" in content_type else ".json"
+        return _read_text(text, suffix, delimiter), source, suffix
+    if "\n" in source and ("," in source or "\t" in source):
+        suffix = (
+            ".tsv"
+            if "\t" in source.splitlines()[0] and "," not in source.splitlines()[0]
+            else ".csv"
+        )
+        return _read_text(source, suffix, delimiter), "inline", suffix
+
+    path = Path(source).expanduser()
+    if not path.exists():
+        raise DataError(
+            f"data source not found: {path}\n"
+            f"Tip: pass a CSV/JSON file, a URL, or inline CSV via --data"
+        )
+    suffix = path.suffix.lower()
+    if suffix in {".parquet", ".pq"}:
+        try:
+            return pd.read_parquet(path), str(path), suffix
+        except ImportError as exc:
+            raise DataError("parquet support needs pyarrow: uv pip install 'tfa[parquet]'") from exc
+    if suffix in {".xlsx", ".xls"}:
+        try:
+            return pd.read_excel(path), str(path), suffix
+        except ImportError as exc:
+            raise DataError("Excel support needs openpyxl: uv pip install 'tfa[excel]'") from exc
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    return _read_text(text, suffix, delimiter), str(path), suffix
+
+
+def _read_text(text: str, suffix: str, delimiter: str | None) -> pd.DataFrame:
+    if not text.strip():
+        raise DataError("data source is empty")
+    if suffix in {".json"}:
+        return _read_json_text(text)
+    if suffix in {".jsonl", ".ndjson"}:
+        return _read_jsonl_text(text)
+    if suffix in {".tsv", ".tab"}:
+        return _read_csv_text(text, delimiter or "\t")
+    if suffix in {".csv", ".txt", ""}:
+        return _read_csv_text(text, delimiter)
+    # Unknown extension: try JSON, then CSV.
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return _read_json_text(text)
+        except DataError:
+            pass
+    return _read_csv_text(text, delimiter)
+
+
+def _normalize(
+    frame: pd.DataFrame,
+    *,
+    time_column: str | None,
+    target: str | None,
+    freq: str | None,
+    fill: str,
+    resample: bool,
+    source: str,
+) -> SeriesData:
+    if frame.empty:
+        raise DataError("data source has no rows")
+    frame = frame.copy()
+    frame.columns = [str(c).strip() for c in frame.columns]
+    if frame.columns.duplicated().any():
+        seen: dict[str, int] = {}
+        columns = []
+        for col in frame.columns:
+            count = seen.get(col, 0)
+            seen[col] = count + 1
+            columns.append(f"{col}.{count}" if count else col)
+        frame.columns = columns
+    frame = frame.dropna(axis=1, how="all")
+    if frame.empty:
+        raise DataError("all columns are empty")
+
+    warnings: list[str] = []
+    time_series: pd.Series | None = None
+    selected_time = time_column
+    if time_column:
+        matches = [c for c in frame.columns if str(c).lower() == str(time_column).lower()]
+        if not matches:
+            raise DataError(
+                f"time column {time_column!r} not found; columns: {list(frame.columns)}"
+            )
+        selected_time = matches[0]
+        time_series = _parse_times(frame[selected_time])
+        if time_series is None:
+            raise DataError(f"time column {selected_time!r} is not parseable as timestamps")
+        frame = frame.drop(columns=[selected_time])
+    elif isinstance(frame.index, pd.DatetimeIndex):
+        time_series = pd.Series(frame.index, index=frame.index)
+        selected_time = frame.index.name or "timestamp"
+    else:
+        for col in list(frame.columns):
+            if str(col).lower() in TIME_NAMES:
+                parsed = _parse_times(frame[col])
+                if parsed is not None:
+                    selected_time = col
+                    time_series = parsed
+                    frame = frame.drop(columns=[col])
+                    break
+        if time_series is None:
+            for col in list(frame.columns):
+                parsed = _parse_times(frame[col])
+                if parsed is not None:
+                    selected_time = col
+                    time_series = parsed
+                    frame = frame.drop(columns=[col])
+                    break
+
+    targets = _pick_target(frame, target)
+    if not targets:
+        raise DataError("no target columns selected")
+    values = pd.DataFrame(index=range(len(frame)))
+    for col in targets:
+        numeric = _numeric(frame[col])
+        if numeric.notna().mean() < 0.5:
+            raise DataError(f"target column {col!r} is not numeric")
+        values[col] = numeric.to_numpy()
+    if time_series is not None:
+        times = pd.DatetimeIndex(time_series)
+        values.index = times
+        time_col = selected_time
+        if values.index.hasnans:
+            values = values[~values.index.isna()]
+            warnings.append("dropped rows with unparseable timestamps")
+        if values.empty:
+            raise DataError("no parseable timestamps left")
+    else:
+        values.index = pd.RangeIndex(len(values))
+        time_col = None
+        warnings.append("no timestamp column detected; using an integer index")
+
+    values = values[~values.index.duplicated(keep="last")].sort_index()
+    duplicates = len(frame) - len(values)
+    if duplicates:
+        warnings.append(f"removed {duplicates} duplicate timestamp(s), keeping the last")
+
+    missing = int(values.isna().sum().sum())
+    if missing:
+        if fill == "drop":
+            values = values.dropna()
+        elif fill == "zero":
+            values = values.fillna(0.0)
+        elif fill == "ffill":
+            values = values.ffill().bfill()
+        elif fill == "none":
+            warnings.append(f"{missing} missing value(s) left in place")
+        else:
+            try:
+                if isinstance(values.index, pd.DatetimeIndex):
+                    values = values.interpolate(method="time", limit_direction="both")
+                else:
+                    values = values.interpolate(method="linear", limit_direction="both")
+                values = values.bfill().ffill()
+            except (ValueError, TypeError):
+                values = values.ffill().bfill()
+        filled = int(values.isna().sum().sum())
+        if missing and fill != "none":
+            warnings.append(f"filled {missing - filled} missing value(s) using '{fill}'")
+    if values.empty:
+        raise DataError("no rows left after cleaning missing values")
+
+    if freq:
+        normalized = normalize_freq(freq)
+    elif isinstance(values.index, pd.DatetimeIndex):
+        normalized = infer_freq(values.index)
+    else:
+        normalized = None
+
+    if resample and isinstance(values.index, pd.DatetimeIndex) and normalized:
+        try:
+            values = (
+                values.resample(normalized)
+                .mean()
+                .interpolate(method="time", limit_direction="both")
+            )
+            warnings.append(f"resampled to {normalized}")
+        except (ValueError, TypeError) as exc:
+            warnings.append(f"resample failed: {exc}")
+
+    if isinstance(values.index, pd.DatetimeIndex) and len(values) > 2:
+        diffs = _deltas_seconds(values.index)
+        if diffs.size and float(np.std(diffs)) > 0.25 * max(float(np.mean(diffs)), 1e-9):
+            warnings.append("irregular sampling detected; forecasts use the median interval")
+    if normalized and isinstance(values.index, pd.DatetimeIndex):
+        values.index.freq = None  # inferred metadata only; avoids pandas surprises
+
+    if any(values[col].nunique(dropna=True) <= 1 for col in values.columns):
+        warnings.append("at least one target is constant")
+
+    meta = {
+        "rows": int(len(values)),
+        "targets": targets,
+        "time_column": time_col,
+        "freq": normalized,
+        "source_type": Path(source).suffix.lstrip(".") if "/" not in source else "url",
+    }
+    return SeriesData(
+        frame=values,
+        targets=targets,
+        time_col=time_col,
+        freq=normalized,
+        source=source,
+        meta=meta,
+        warnings=warnings,
+    )
+
+
+def load_data(
+    source: Any = None,
+    *,
+    csv: str | None = None,
+    values: Any = None,
+    timestamps: Any = None,
+    target: str | None = None,
+    time_column: str | None = None,
+    freq: str | None = None,
+    fill: str = "interpolate",
+    resample: bool = False,
+    delimiter: str | None = None,
+) -> SeriesData:
+    """Load and normalise a time series from almost anything.
+
+    ``source`` may be a path, URL, inline CSV/JSON text, list of values, dict
+    payload or pandas object.  ``csv``/``values``/``timestamps`` provide the same
+    functionality for API callers.
+    """
+    if isinstance(source, SeriesData):
+        return source
+    if values is not None:
+        source = {"values": values, "timestamps": timestamps, "target": target}
+        target = None
+    elif csv is not None:
+        source = {"csv": csv}
+        target = target
+    if source is None:
+        raise DataError("no data source supplied")
+    if fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
+        raise DataError("fill must be one of: interpolate, ffill, drop, zero, none")
+
+    frame, label, _suffix = _read_source(source, delimiter)
+    if not isinstance(frame, pd.DataFrame):
+        frame = _payload_frame(frame)
+    if target is None and isinstance(source, dict):
+        target = source.get("target") or None
+        time_column = time_column or source.get("time_column")
+        freq = freq or source.get("freq")
+    return _normalize(
+        frame,
+        time_column=time_column,
+        target=target,
+        freq=freq,
+        fill=fill,
+        resample=resample,
+        source=label,
+    )

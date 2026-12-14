@@ -1,0 +1,602 @@
+"""Live forecasting with a feedback loop.
+
+Every time the source changes the runner:
+
+1. scores the predictions it made previously against the newly arrived actuals,
+2. absorbs the new observations into the current model and emits the next
+   forecast immediately,
+3. hands the full updated series to a background trainer, which fine-tunes or
+   refits the model and hot-swaps it in for the following cycle.
+
+That is the closed loop: predictions are graded, the model learns from the
+graded data while the next forecast is already on screen.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .data import DataError, SeriesData, load_data
+from .runtime import Runtime, Session, _round, _timestamp, now_iso
+
+Event = dict[str, Any]
+Callback = Callable[[Event], None]
+
+
+@dataclass
+class LiveOptions:
+    model: str
+    source: Any
+    target: str | None = None
+    horizon: int | None = None
+    interval: float = 2.0
+    retrain: bool = True
+    retrain_interval: float = 0.0
+    epochs: int | None = None
+    lr: float | None = None
+    fill: str = "interpolate"
+    freq: str | None = None
+    time_column: str | None = None
+    save: bool = True
+    fit_initial: bool = True
+    emit: str = "change"
+    max_updates: int = 0
+    duration: float = 0.0
+    history: int = 64
+    train_timeout: float = 120.0
+
+
+class FeedbackTracker:
+    """Scores earlier point forecasts against actuals as they arrive."""
+
+    def __init__(self) -> None:
+        self.pending: dict[Any, dict[str, Any]] = {}
+        self.points: list[dict[str, Any]] = []
+        self.n = 0
+        self.abs_err = 0.0
+        self.sq_err = 0.0
+        self.bias = 0.0
+        self.inside80 = 0
+        self.inside95 = 0
+        self.naive_sum = 0.0
+        self.naive_n = 0
+        self.per_step: dict[int, list[float]] = {}
+        self.last_key: Any = None
+        self.last_value: float | None = None
+        self.lock = threading.RLock()
+
+    def initialize(self, frame: pd.DataFrame, target: str) -> None:
+        values = frame[target].to_numpy(dtype=float)
+        if values.size > 1:
+            self.naive_sum = float(np.sum(np.abs(np.diff(values))))
+            self.naive_n = int(values.size - 1)
+        if values.size:
+            self.last_key = frame.index[-1]
+            self.last_value = float(values[-1])
+
+    def register(
+        self,
+        future: pd.Index,
+        forecast,
+        records: list[dict[str, Any]],
+    ) -> None:
+        with self.lock:
+            for i, record in enumerate(records):
+                if i >= len(future):
+                    break
+                key = future[i]
+                if key in self.pending:
+                    continue
+                self.pending[key] = {
+                    "step": i + 1,
+                    "value": record["value"],
+                    "lower80": record.get("lower80"),
+                    "upper80": record.get("upper80"),
+                    "lower95": record.get("lower95"),
+                    "upper95": record.get("upper95"),
+                }
+            if len(self.pending) > 5000:
+                for key in list(self.pending)[: len(self.pending) - 4000]:
+                    self.pending.pop(key, None)
+
+    def score(self, frame: pd.DataFrame, target: str) -> Event | None:
+        with self.lock:
+            values = frame[target].to_numpy(dtype=float)
+            if not len(values):
+                return None
+            new_rows: list[tuple[Any, float]] = []
+            if self.last_key is not None:
+                try:
+                    mask = frame.index > self.last_key
+                except TypeError:
+                    mask = np.zeros(len(frame), dtype=bool)
+                for key, value in zip(
+                    frame.index[np.asarray(mask)], values[np.asarray(mask)], strict=False
+                ):
+                    new_rows.append((key, float(value)))
+            previous = self.last_value
+            for _key, value in new_rows:
+                if previous is not None:
+                    self.naive_sum += abs(value - previous)
+                    self.naive_n += 1
+                previous = value
+            if new_rows:
+                self.last_key, self.last_value = new_rows[-1]
+
+            scored = 0
+            newly: list[dict[str, Any]] = []
+            for key in list(self.pending):
+                try:
+                    loc = frame.index.get_loc(key)
+                except (KeyError, TypeError):
+                    continue
+                if isinstance(loc, slice):
+                    loc = loc.start
+                if not isinstance(loc, (int, np.integer)):
+                    continue
+                actual = float(values[loc])
+                info = self.pending.pop(key)
+                pred = float(info["value"])
+                error = pred - actual
+                self.n += 1
+                self.abs_err += abs(error)
+                self.sq_err += error * error
+                self.bias += error
+                step = int(info["step"])
+                self.per_step.setdefault(step, []).append(abs(error))
+                if (
+                    info.get("lower80") is not None
+                    and info.get("upper80") is not None
+                    and float(info["lower80"]) <= actual <= float(info["upper80"])
+                ):
+                    self.inside80 += 1
+                if (
+                    info.get("lower95") is not None
+                    and info.get("upper95") is not None
+                    and float(info["lower95"]) <= actual <= float(info["upper95"])
+                ):
+                    self.inside95 += 1
+                point = {
+                    "timestamp": _timestamp(key),
+                    "actual": _round(actual),
+                    "predicted": _round(pred),
+                    "error": _round(error),
+                    "abs_error": _round(abs(error)),
+                    "step": step,
+                }
+                newly.append(point)
+                self.points.append(point)
+                scored += 1
+            if len(self.points) > 1000:
+                self.points = self.points[-500:]
+            if not scored and not new_rows:
+                return None
+            return {
+                "event": "feedback",
+                "scored": scored,
+                "new_rows": len(new_rows),
+                "metrics": self.metrics(),
+                "points": newly[-12:],
+                "timestamp": now_iso(),
+            }
+
+    def metrics(self) -> Event:
+        with self.lock:
+            if self.n:
+                mae = self.abs_err / self.n
+                rmse = float(np.sqrt(self.sq_err / self.n))
+                bias = self.bias / self.n
+                naive = self.naive_sum / self.naive_n if self.naive_n else None
+                mase = mae / naive if naive and naive > 0 else None
+                coverage80 = self.inside80 / self.n if self.n else None
+                coverage95 = self.inside95 / self.n if self.n else None
+            else:
+                mae = rmse = bias = mase = coverage80 = coverage95 = None
+            steps = {
+                str(step): {
+                    "n": len(errors),
+                    "mae": _round(float(np.mean(errors))),
+                }
+                for step, errors in sorted(self.per_step.items())
+                if errors
+            }
+            return {
+                "n": self.n,
+                "mae": _round(mae) if mae is not None else None,
+                "rmse": _round(rmse) if rmse is not None else None,
+                "mase": _round(mase) if mase is not None else None,
+                "bias": _round(bias) if bias is not None else None,
+                "coverage80": _round(coverage80) if coverage80 is not None else None,
+                "coverage95": _round(coverage95) if coverage95 is not None else None,
+                "per_step": steps,
+                "last_points": self.points[-12:],
+            }
+
+
+def _signature(frame: pd.DataFrame) -> str:
+    hashed = pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype=np.uint64)
+    return hashlib.sha1(hashed.tobytes(), usedforsecurity=False).hexdigest()
+
+
+class LiveRunner:
+    def __init__(self, runtime: Runtime, options: LiveOptions, session: Session | None = None):
+        self.runtime = runtime
+        self.options = options
+        self.session = session
+        self.stop_event = threading.Event()
+        self._emit_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._train_event = threading.Event()
+        self._trainer_stop = threading.Event()
+        self._trainer: threading.Thread | None = None
+        self._training = False
+        self._generation = 0
+        self._updates = 0
+        self._signature: str | None = None
+        self._series: SeriesData | None = None
+        self._engine = None
+        self._manifest: dict[str, Any] = {}
+        self._ref: str = ""
+        self._target: str = ""
+        self._horizon: int = 12
+        self._is_adapter = False
+        self._tracker = FeedbackTracker()
+        self._last_train = 0.0
+        self._last_saved = False
+        self._callback: Callback | None = None
+        self._events = 0
+        self._file_stamp: tuple[float, int] | None = None
+
+    # -- helpers -----------------------------------------------------------
+    def _emit(self, event: Event) -> None:
+        with self._emit_lock:
+            event.setdefault("timestamp", now_iso())
+            event.setdefault("generation", self._generation)
+            event.setdefault("updates", self._updates)
+            if self.session is not None:
+                if event.get("event") == "forecast":
+                    self.session.touch(
+                        updates=self.session.updates + 1,
+                        horizon=self._horizon,
+                        message=str(event.get("reason", "")),
+                    )
+                elif event.get("event") == "error":
+                    self.session.touch(errors=self.session.errors + 1)
+            self._events += 1
+            if self._callback is not None:
+                self._callback(event)
+
+    def _load(self) -> SeriesData:
+        source = self.options.source
+        if (
+            isinstance(source, str)
+            and not source.startswith(("http://", "https://"))
+            and source != "-"
+        ):
+            try:
+                path = Path(source).expanduser()
+                stat = path.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                if self._file_stamp == stamp and self._series is not None:
+                    return self._series
+                self._file_stamp = stamp
+            except (OSError, TypeError):
+                pass
+        return load_data(
+            source,
+            target=self.options.target,
+            fill=self.options.fill,
+            freq=self.options.freq,
+            time_column=self.options.time_column,
+        )
+
+    def _make_forecast(self, reason: str, new_rows: int = 0, absorbed: bool = False) -> Event:
+        assert self._series is not None
+        series = self._series
+        with self._state_lock:
+            engine = self._engine
+            generation = self._generation
+        forecast = engine.predict(self._horizon)
+        future = series.future_index(self._horizon)
+        records: list[dict[str, Any]] = []
+        for i in range(self._horizon):
+            records.append(
+                {
+                    "timestamp": _timestamp(future[i]) if i < len(future) else i + 1,
+                    "value": _round(forecast.mean[i]),
+                    "lower80": _round(forecast.lower80[i])
+                    if forecast.lower80 is not None
+                    else None,
+                    "upper80": _round(forecast.upper80[i])
+                    if forecast.upper80 is not None
+                    else None,
+                    "lower95": _round(forecast.lower95[i])
+                    if forecast.lower95 is not None
+                    else None,
+                    "upper95": _round(forecast.upper95[i])
+                    if forecast.upper95 is not None
+                    else None,
+                }
+            )
+        self._tracker.register(future, forecast, records)
+        history = self.runtime._history(series, self._target, limit=self.options.history)
+        return {
+            "event": "forecast",
+            "model": self._ref,
+            "engine": self._manifest.get("engine"),
+            "backend": self._manifest.get("backend", "builtin"),
+            "target": self._target,
+            "horizon": self._horizon,
+            "freq": series.freq,
+            "source": series.source,
+            "reason": reason,
+            "new_rows": new_rows,
+            "absorbed": absorbed,
+            "generation": generation,
+            "forecast": records,
+            "values": [record["value"] for record in records],
+            "history": history,
+            "metrics": self._tracker.metrics(),
+            "training": self._training,
+            "data": series.summary(),
+            "timestamp": now_iso(),
+        }
+
+    def _save(self, engine) -> None:
+        if not self.options.save or self._series is None:
+            return
+        try:
+            self.runtime.store.save_engine(self._ref, engine, save_state=not self._is_adapter)
+            self.runtime.store.update(
+                self._ref,
+                params=engine.params,
+                horizon=self._horizon,
+                target=self._target,
+                freq=self._series.freq,
+                data={
+                    "source": self._series.source,
+                    "rows": self._series.n,
+                    "span": self._series.span,
+                    "freq": self._series.freq,
+                    "target": self._target,
+                },
+                metrics=self._tracker.metrics(),
+                trained_at=now_iso(),
+                runs=int(self._manifest.get("runs") or 0) + 1,
+            )
+            self._manifest = self.runtime.store.read_manifest(self._ref)
+            self._last_saved = True
+        except Exception as exc:  # noqa: BLE001 - persistence must not kill the stream
+            self._emit({"event": "error", "stage": "save", "error": str(exc)})
+
+    # -- background trainer ------------------------------------------------
+    def _train_loop(self) -> None:
+        while not self._trainer_stop.is_set():
+            triggered = self._train_event.wait(0.25)
+            if self._trainer_stop.is_set():
+                break
+            if not triggered:
+                continue
+            self._train_event.clear()
+            if self.options.retrain_interval > 0:
+                remaining = self.options.retrain_interval - (time.monotonic() - self._last_train)
+                if remaining > 0 and self.stop_event.wait(remaining):
+                    break
+            with self._state_lock:
+                engine = self._engine.clone() if self._engine is not None else None
+                series = self._series
+                generation = self._generation
+            if engine is None or series is None:
+                continue
+            self._training = True
+            started = time.perf_counter()
+            self._last_train = time.monotonic()
+            self._emit(
+                {
+                    "event": "training",
+                    "model": self._ref,
+                    "rows": series.n,
+                    "generation": generation,
+                    "epochs": self.options.epochs,
+                }
+            )
+            try:
+                y = series.values(self._target)
+                if engine.is_fitted and engine.supports_finetune:
+                    result = engine.finetune(y, epochs=self.options.epochs, lr=self.options.lr)
+                else:
+                    engine.fit(y)
+                    result = {"engine": engine.name, "epochs": 0, "loss": None}
+                with self._state_lock:
+                    if generation <= self._generation:
+                        self._engine = engine
+                        self._generation += 1
+                        self._manifest["trained_at"] = now_iso()
+                elapsed = time.perf_counter() - started
+                self._save(engine)
+                self._emit(
+                    {
+                        "event": "trained",
+                        "model": self._ref,
+                        "generation": self._generation,
+                        "seconds": round(elapsed, 3),
+                        "loss": result.get("loss"),
+                        "epochs": result.get("epochs"),
+                        "metrics": self._tracker.metrics(),
+                        "rows": series.n,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the live loop alive
+                self._emit(
+                    {
+                        "event": "error",
+                        "stage": "train",
+                        "error": str(exc),
+                        "model": self._ref,
+                    }
+                )
+            finally:
+                self._training = False
+
+    def _start_trainer(self) -> None:
+        if not self.options.retrain:
+            return
+        self._trainer_stop.clear()
+        self._trainer = threading.Thread(target=self._train_loop, name="tfa-trainer", daemon=True)
+        self._trainer.start()
+
+    def _stop_trainer(self) -> None:
+        self._trainer_stop.set()
+        self._train_event.set()
+        if self._trainer is not None:
+            self._trainer.join(timeout=self.options.train_timeout)
+            self._trainer = None
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self._train_event.set()
+
+    # -- main loop ---------------------------------------------------------
+    def run(self, on_event: Callback, stop_event: threading.Event | None = None) -> None:
+        self._callback = on_event
+        stop = stop_event or self.stop_event
+        started = time.monotonic()
+        try:
+            series = self._load()
+            self._series = series
+            manifest, _pulled = self.runtime.resolve(self.options.model)
+            self._manifest = manifest
+            self._ref = manifest["name"]
+            engine, manifest = self.runtime.store.load_engine(self._ref)
+            self._manifest = manifest
+            self._is_adapter = manifest.get("backend", "builtin") != "builtin"
+            self._target = self.options.target or manifest.get("target") or series.targets[0]
+            if "," in str(self._target):
+                self._target = str(self._target).split(",")[0].strip()
+            if self._target not in series.frame.columns:
+                raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
+            self._horizon = int(self.options.horizon or manifest.get("horizon") or 12)
+            if self._horizon <= 0:
+                raise DataError("horizon must be positive")
+            if self._is_adapter:
+                engine.params["horizon"] = max(
+                    self._horizon, int(engine.params.get("horizon") or 0)
+                )
+                if series.freq:
+                    engine.params["freq"] = series.freq
+            y = series.values(self._target)
+            if self.options.fit_initial or not engine.is_fitted:
+                engine.fit(y)
+            else:
+                engine.absorb(y)
+            self._engine = engine
+            self._signature = _signature(series.frame)
+            self._tracker.initialize(series.frame, self._target)
+            if self.options.save and self.options.fit_initial:
+                self._save(engine)
+            self._emit(
+                {
+                    **self._make_forecast("initial"),
+                    "fit_initial": self.options.fit_initial,
+                }
+            )
+            self._start_trainer()
+            self._emit({"event": "ready", "model": self._ref, "target": self._target})
+
+            while not stop.is_set():
+                if self.options.duration and time.monotonic() - started >= self.options.duration:
+                    break
+                if self.options.max_updates and self._updates >= self.options.max_updates:
+                    break
+                if stop.wait(max(0.05, float(self.options.interval))):
+                    break
+                try:
+                    snapshot = self._load()
+                except Exception as exc:  # noqa: BLE001 - partial writes happen
+                    self._emit(
+                        {
+                            "event": "error",
+                            "stage": "load",
+                            "error": str(exc),
+                            "retrying_in": self.options.interval,
+                        }
+                    )
+                    continue
+                signature = _signature(snapshot.frame)
+                if signature == self._signature:
+                    if self.options.emit == "always":
+                        self._emit(self._make_forecast("heartbeat"))
+                    continue
+                previous_n = self._series.n if self._series is not None else 0
+                new_rows = max(0, snapshot.n - previous_n)
+                self._series = snapshot
+                self._signature = signature
+                feedback = self._tracker.score(snapshot.frame, self._target)
+                if feedback is not None:
+                    self._emit(feedback)
+                with self._state_lock:
+                    engine = self._engine
+                absorbed = False
+                if engine is not None and engine.is_fitted:
+                    try:
+                        absorbed = engine.absorb(snapshot.values(self._target))
+                    except Exception:  # noqa: BLE001
+                        absorbed = False
+                self._updates += 1
+                self._emit(
+                    self._make_forecast(
+                        "update" if new_rows else "revision",
+                        new_rows=new_rows,
+                        absorbed=absorbed,
+                    )
+                )
+                if self.options.retrain:
+                    self._train_event.set()
+            if self.options.retrain and self.options.max_updates:
+                deadline = time.monotonic() + min(30.0, self.options.train_timeout)
+                while (
+                    self._training or self._train_event.is_set()
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+        except Exception as exc:  # noqa: BLE001 - surface a final error event
+            self._emit({"event": "error", "stage": "run", "error": str(exc)})
+            raise
+        finally:
+            self._stop_trainer()
+            self._emit(
+                {
+                    "event": "stopped",
+                    "model": self._ref or str(self.options.model),
+                    "updates": self._updates,
+                    "events": self._events,
+                    "saved": self._last_saved,
+                }
+            )
+            if self.session is not None:
+                self.runtime.finish_session(self.session, status="stopped")
+
+    # -- convenience -------------------------------------------------------
+    @property
+    def engine(self):
+        return self._engine
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def target(self) -> str:
+        return self._target
+
+    @property
+    def series(self) -> SeriesData | None:
+        return self._series
