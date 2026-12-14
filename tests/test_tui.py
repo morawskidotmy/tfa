@@ -42,6 +42,11 @@ async def test_tui_run_forecast(tmp_path: Path, monkeypatch):
         summary = app.query_one("#forecast-summary", Static)
         assert "theta" in str(summary.content)
         assert "target=passengers" in str(summary.content)
+        bars = app.query_one("#bars", Static)
+        assert "▇" in str(bars.content)
+        active = app.query_one("#active-model", Static)
+        assert "theta:latest" in str(active.content)
+        assert "gen 0" not in str(active.content)
         # model was auto-pulled into the isolated store
         assert (tmp_path / "home" / "models" / "theta" / "latest" / "manifest.json").is_file()
 
@@ -53,10 +58,10 @@ async def test_tui_catalog_filter(tmp_path: Path, monkeypatch):
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.pause()
         box = app.query_one("#catalog-filter", Input)
-        box.value = "chronos"
+        box.value = "chronos-3"
         await pilot.pause(0.2)
         table = app.query_one("#catalog-table", DataTable)
-        assert 0 < table.row_count < 10
+        assert table.row_count == 5
 
 
 @pytest.mark.asyncio

@@ -184,6 +184,20 @@ def _fmt_date(value: Any) -> str:
     return text.replace("T", " ")[:19]
 
 
+def _fmt_params(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if number >= 1e9:
+        return f"{number / 1e9:.1f}B"
+    if number >= 1e6:
+        return f"{number / 1e6:.1f}M"
+    if number >= 1e3:
+        return f"{number / 1e3:.0f}K"
+    return f"{number:.0f}"
+
+
 def _source_from_manifest(runtime: Runtime, model: str) -> str:
     manifest, _ = runtime.resolve(model)
     data = manifest.get("data") or {}
@@ -221,7 +235,7 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
     if args.json:
         _json_print(result)
     else:
-        print_forecast(console, result)
+        print_forecast(console, result, chart=args.chart)
     return 0
 
 
@@ -488,16 +502,18 @@ def cmd_catalog(args, client: Client | None, runtime: Runtime | None) -> int:
     table.add_column("NAME", style="bold")
     table.add_column("FAMILY", style="cyan")
     table.add_column("BACKEND", style="dim")
+    table.add_column("PARAMS", justify="right")
     table.add_column("YEAR", justify="right")
     table.add_column("DESCRIPTION")
     for model in models:
         description = str(model.get("description") or "")
-        if len(description) > 72:
-            description = description[:69] + "…"
+        if len(description) > 62:
+            description = description[:59] + "…"
         table.add_row(
             str(model.get("label") or model.get("id")),
             str(model.get("family")),
             str(model.get("backend")),
+            _fmt_params(model.get("params_count")),
             str(model.get("year") or "—"),
             description,
         )
@@ -673,6 +689,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-fit", action="store_true", help="use stored weights only")
     run.add_argument("--no-eval", action="store_true", help="skip holdout evaluation")
     run.add_argument("--save", action="store_true", help="persist fitted weights")
+    run.add_argument(
+        "--chart",
+        choices=["bars", "both", "spark", "none"],
+        default="bars",
+        help="terminal chart style (termgraph bars; 'both' adds a sparkline; 'none' disables)",
+    )
     _add_output(run)
 
     train = sub.add_parser("train", help="fit or fine-tune a model and save it")

@@ -83,6 +83,53 @@ def test_search_filters():
     assert len(catalog.families()) >= 5
 
 
+def test_foundation_families_have_size_variants():
+    by_family: dict[str, list] = {}
+    for model in catalog.FOUNDATION_MODELS:
+        by_family.setdefault(model.family_id or "", []).append(model)
+
+    chronos3 = by_family["chronos-3"]
+    assert {model.variant for model in chronos3} == {"tiny", "mini", "small", "base", "large"}
+    assert {model.params_count for model in chronos3} == {
+        24_742_254,
+        46_430_990,
+        155_645_134,
+        473_358_766,
+        1_507_479_406,
+    }
+    assert len(by_family["toto"]) == 7
+    assert {m.params_count for m in by_family["toto"]} >= {4_144_448, 2_454_281_792}
+    assert len(by_family["moirai"]) == 9
+    assert len(by_family["timestral"]) == 4
+    assert len(by_family["chronos-t5"]) == 5
+    assert len(by_family["chronos-bolt"]) == 4
+    assert len(by_family["yinglong"]) == 4
+    assert len(by_family["pathfm"]) == 3
+    assert all(model.family == "foundation" for model in catalog.FOUNDATION_MODELS)
+    assert all(
+        model.params_count is None or model.params_count > 0 for model in catalog.FOUNDATION_MODELS
+    )
+
+
+def test_foundation_family_aliases_and_sizes():
+    assert catalog.resolve("chronos-3").id == "chronos-3-large"
+    assert catalog.resolve("chronos-3-tiny").params_count == 24_742_254
+    assert catalog.resolve("Chronos-3 (Small)").id == "chronos-3-small"
+    assert catalog.resolve("toto-2.0-1b").id == "toto-2.0-1b"
+    assert catalog.resolve("timesfm-3").id == "timesfm-3.0"
+    assert catalog.resolve("moirai-1.1").id == "moirai-1.1-base"
+    assert len(catalog.search("chronos-3")) == 5
+    assert len(catalog.search("toto-2.0")) >= 6
+
+
+def test_public_checkpoints_are_mostly_registered():
+    with_ids = [model for model in catalog.FOUNDATION_MODELS if model.hf_id]
+    without = [model for model in catalog.FOUNDATION_MODELS if not model.hf_id]
+    assert len(with_ids) == 64
+    assert len(without) == 13
+    assert all("/" in model.hf_id for model in with_ids if model.hf_id)
+
+
 def test_deep_and_stats_models_are_registered():
     assert catalog.resolve("patchtst").backend == "neuralforecast"
     assert catalog.resolve("autoarima").backend == "statsforecast"

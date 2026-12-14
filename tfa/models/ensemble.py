@@ -70,6 +70,8 @@ class EnsembleEngine(BaseEngine):
         names = self._candidate_names()
         if not names:
             names = ["seasonal_naive"]
+        if m > 1 and "sarima" not in names:
+            names.append("sarima")
         holdout = int(self.params.get("holdout") or 0)
         if holdout <= 0:
             holdout = int(min(24, max(3, n // 5)))

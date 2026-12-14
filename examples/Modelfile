@@ -4,7 +4,7 @@
 FROM holt_winters
 
 PARAM seasonality 12
-PARAM seasonal mul
+PARAM seasonal add
 PARAM damped false
 
 TARGET passengers

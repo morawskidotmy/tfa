@@ -299,12 +299,22 @@ class LiveRunner:
             time_column=self.options.time_column,
         )
 
-    def _make_forecast(self, reason: str, new_rows: int = 0, absorbed: bool = False) -> Event:
+    def _make_forecast(
+        self,
+        reason: str,
+        new_rows: int = 0,
+        *,
+        engine=None,
+        generation: int | None = None,
+        training: bool = False,
+    ) -> Event:
         assert self._series is not None
         series = self._series
         with self._state_lock:
-            engine = self._engine
-            generation = self._generation
+            if engine is None:
+                engine = self._engine
+            if generation is None:
+                generation = self._generation
         forecast = engine.predict(self._horizon)
         future = series.future_index(self._horizon)
         records: list[dict[str, Any]] = []
@@ -340,13 +350,14 @@ class LiveRunner:
             "source": series.source,
             "reason": reason,
             "new_rows": new_rows,
-            "absorbed": absorbed,
             "generation": generation,
+            "weights": "previous" if training else "current",
+            "training": training,
+            "swapped": False,
             "forecast": records,
             "values": [record["value"] for record in records],
             "history": history,
             "metrics": self._tracker.metrics(),
-            "training": self._training,
             "data": series.summary(),
             "timestamp": now_iso(),
         }
@@ -428,6 +439,7 @@ class LiveRunner:
                         "event": "trained",
                         "model": self._ref,
                         "generation": self._generation,
+                        "swapped": True,
                         "seconds": round(elapsed, 3),
                         "loss": result.get("loss"),
                         "epochs": result.get("epochs"),
@@ -479,11 +491,14 @@ class LiveRunner:
             engine, manifest = self.runtime.store.load_engine(self._ref)
             self._manifest = manifest
             self._is_adapter = manifest.get("backend", "builtin") != "builtin"
+            explicit_target = bool(self.options.target)
             self._target = self.options.target or manifest.get("target") or series.targets[0]
             if "," in str(self._target):
                 self._target = str(self._target).split(",")[0].strip()
             if self._target not in series.frame.columns:
-                raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
+                if explicit_target:
+                    raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
+                self._target = series.targets[0]
             self._horizon = int(self.options.horizon or manifest.get("horizon") or 12)
             if self._horizon <= 0:
                 raise DataError("horizon must be positive")
@@ -545,22 +560,22 @@ class LiveRunner:
                     self._emit(feedback)
                 with self._state_lock:
                     engine = self._engine
-                absorbed = False
-                if engine is not None and engine.is_fitted:
-                    try:
-                        absorbed = engine.absorb(snapshot.values(self._target))
-                    except Exception:  # noqa: BLE001
-                        absorbed = False
+                    generation = self._generation
+                if self.options.retrain:
+                    # Start the replacement fit on the new data *before* we
+                    # compute, so prediction and training overlap. The captured
+                    # engine is still the old one; the swap happens later.
+                    self._train_event.set()
                 self._updates += 1
                 self._emit(
                     self._make_forecast(
                         "update" if new_rows else "revision",
                         new_rows=new_rows,
-                        absorbed=absorbed,
+                        engine=engine,
+                        generation=generation,
+                        training=self.options.retrain,
                     )
                 )
-                if self.options.retrain:
-                    self._train_event.set()
             if self.options.retrain and self.options.max_updates:
                 deadline = time.monotonic() + min(30.0, self.options.train_timeout)
                 while (

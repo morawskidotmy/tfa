@@ -67,6 +67,25 @@ def test_forecast_from_file_and_values(live_server, csv_path: Path):
     assert inline["metrics"] == {}
 
 
+def test_forecast_uses_series_target_when_manifest_target_is_stale(live_server, tmp_path: Path):
+    _server, store, url = live_server
+    store.create("stale", "theta", {"seasonality": 12}, target="passengers")
+    path = tmp_path / "market.csv"
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=30, freq="h"),
+            "price": [0.2 + i * 0.02 for i in range(30)],
+        }
+    )
+    frame.to_csv(path, index=False)
+    client = Client(url)
+    result = client.forecast("stale", str(path), horizon=3, evaluate=False)
+    assert result["target"] == "price"
+    assert len(result["values"]) == 3
+    with pytest.raises(ClientError):
+        client.forecast("stale", str(path), target="passengers", horizon=2)
+
+
 def test_train_show_copy_delete(live_server, csv_path: Path):
     _server, _store, url = live_server
     client = Client(url)

@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from tfa.models import UnknownModelError, build_engine
-from tfa.models.adapters import OptionalBackendError
 from tfa.models.base import BaseEngine, ModelError, NotFitted
 from tfa.models.utils import (
     infer_seasonality,
@@ -271,10 +270,13 @@ def test_absorb_ar_and_mlp_history(seasonal_y: np.ndarray):
 def test_unknown_model_and_adapter_errors():
     with pytest.raises(UnknownModelError):
         build_engine("definitely-not-real")
-    with pytest.raises(OptionalBackendError, match="tfa\\[hf\\]"):
-        build_engine("chronos-2").fit(np.arange(20.0))
-    with pytest.raises(OptionalBackendError, match="huggingface"):
-        build_engine("chronos-3-large").fit(np.arange(20.0))
+
+    # Chronos-2 and Chronos-3 now load and run on CPU in the suite environment.
+    chronos2 = build_engine("chronos-2").fit(np.arange(20.0))
+    assert np.all(np.isfinite(chronos2.predict(3).mean))
+
+    chronos3 = build_engine("chronos-3-large").fit(np.arange(20.0))
+    assert np.all(np.isfinite(chronos3.predict(3).mean))
 
 
 def test_infer_seasonality_helpers(seasonal_y: np.ndarray):

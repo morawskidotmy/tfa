@@ -8,32 +8,35 @@
 An **Ollama-style runtime for time-series forecasting**: a local model store, an `ollama`-like CLI, a terminal UI, an NDJSON HTTP API, automatic data parsing, and a live forecasting loop that grades its own predictions and retrains in the background.
 
 ```text
-$ tfa run auto --data examples/airline.csv --horizon 12
+$ tfa run auto --data examples/retail_daily.csv --horizon 14 --chart spark
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ auto:latest  target=passengers  engine=auto  MS  144 points · 1949-01-01 →   │
-│ 1960-12-01                                                                   │
-│  #   timestamp             forecast      80% interval      95% interval      │
-│ ───────────────────────────────────────────────────────────────────────      │
-│  1   1961-01-01T00:00:00     452.58   436.69 … 468.46   428.27 … 476.88      │
-│  2   1961-02-01T00:00:00     429.17   406.70 … 451.64   394.80 … 463.54      │
-│  3   1961-03-01T00:00:00     468.50   440.97 … 496.02   426.41 … 510.59      │
-│  4   1961-04-01T00:00:00     503.66   471.88 … 535.43   455.05 … 552.26      │
+│ auto:latest  target=revenue  engine=auto  D  730 points · 2024-01-01 →       │
+│ 2025-12-30                                                                   │
+│  #   timestamp             forecast        80% interval        95% interval  │
+│ ───────────────────────────────────────────────────────────────────────────  │
+│  1   2025-12-31T00:00:00    2,397.2   1,956.2 … 2,838.1   1,722.7 … 3,071.6  │
+│  2   2026-01-01T00:00:00    2,493.2   1,869.5 … 3,116.8   1,539.4 … 3,446.9  │
+│  3   2026-01-02T00:00:00    2,775.0   2,011.2 … 3,538.8   1,606.9 … 3,943.1  │
+│  4   2026-01-03T00:00:00    3,163.6   2,281.6 … 4,045.5   1,814.7 … 4,512.4  │
 │  ...                                                                         │
-│ range 271.00 … 622.00                                                        │
-│ MASE 0.6373 · MAE 20.41 · RMSE 23.80 · sMAPE 4.617% · WAPE 4.057%            │
+│ history ▂▃▂▄▃▂▁▁▂▂▃▃▁▁▂▂▄▄▃▁▁▂▂▂▃▃▁▂▂▂▂▃▃▂▁▃▆▄█▆▅▂▄▄▄▆▆▄▃▄▅▅▆▆▄▃  forecast   │
+│ ▂▃▅█▆▂▁▂▃▅█▆▂▁                                                               │
+│ range 1,674.9 … 4,346.1                                                      │
+│ MASE 0.7881 · MAE 155.00 · RMSE 172.26 · sMAPE 5.35% · WAPE 5.254%           │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 > [!NOTE]
-> Everything runs locally. The native forecasting engines need only `numpy`, `pandas` and `scipy`; the CLI and TUI add `rich` and `textual`. Foundation models and deep-learning libraries are optional extras.
+> Everything runs locally. The native forecasting engines need only `numpy`, `pandas` and `scipy`; the CLI and TUI add `rich`, `textual` and [`termgraph`](https://github.com/mkaz/termgraph). Foundation models and deep-learning libraries are optional extras.
 
 ## Highlights
 
 - **Model store with tags** — `theta:latest`, `holt_winters:v2`; manifests and weights are plain files under `~/.tfa`.
-- **76-model catalog** — 17 native engines, 31 foundation models, and adapters for `neuralforecast`, `statsforecast` and `darts`.
+- **122-model catalog** — 17 native engines, 77 foundation-model checkpoints across 24 families, and adapters for `neuralforecast`, `statsforecast` and `darts`.
 - **Automatic data parsing** — CSV, TSV, JSON, JSONL, Parquet, Excel, URLs and inline text; detects timestamps, targets, frequency and gaps.
 - **Live feedback loop** — score earlier forecasts against new actuals, emit the next forecast immediately, then refit or fine-tune in a background thread and hot-swap the engine.
 - **One API for everything** — the CLI, TUI, HTTP daemon and Python client share the same runtime.
+- **Terminal-native charts** — Unicode sparklines plus [`termgraph`](https://github.com/mkaz/termgraph) bars (`--chart bars|both`) in the CLI, and both in the TUI.
 - **No schema code** — point at a file and forecast.
 
 ## Install
@@ -78,17 +81,17 @@ uv run tfa catalog --native
 uv run tfa catalog --search chronos
 
 # Inspect a file without writing any schema code.
-uv run tfa data examples/airline.csv
+uv run tfa data examples/retail_daily.csv
 
 # Forecast with a native engine. `run` auto-pulls a catalog model.
-uv run tfa run theta --data examples/airline.csv --horizon 12
+uv run tfa run theta --data examples/retail_daily.csv --horizon 14
 
 # Automatic model selection on the same series.
-uv run tfa run auto --data examples/airline.csv --horizon 12
+uv run tfa run auto --data examples/retail_daily.csv --horizon 14
 
 # Train, persist, then forecast from the saved model without repeating --data.
-uv run tfa train holt_winters --data examples/airline.csv --target passengers \
-  --horizon 12 --holdout 0.2
+uv run tfa train holt_winters --data examples/retail_daily.csv --target revenue \
+  --horizon 14 --holdout 0.2
 uv run tfa run holt_winters:latest --horizon 24
 
 # Copy, list and remove local models.
@@ -101,6 +104,25 @@ uv run tfa rm holt_winters:v2 -y
 > `tfa run` behaves like `ollama run`: if the model is not in the local store, it creates it from the catalog entry and fits it on the data you pass.
 
 `tfa train` saves by default; pass `--no-save` for a throwaway fit. `tfa run` only persists fitted weights when you pass `--save` (and only for a single target).
+
+## Bundled datasets
+
+The `examples/` directory contains a few deterministic, realistic series to exercise different model classes. They are synthetic but shaped like real workloads:
+
+| File | Shape | Good for |
+| --- | --- | --- |
+| `retail_daily.csv` | 730 days, revenue/orders/marketing/promo, weekly + annual + promo effects | `auto`, `holt_winters`, regression, multi-target runs |
+| `web_traffic_hourly.csv` | 1,080 hours, sessions/signups/latency, daily + weekly cycles, incident spikes | hourly seasonality, anomaly-aware evaluation |
+| `intermittent_demand.csv` | 240 days with ~80% zeros and lumpy spikes | `croston`, intermittent-demand metrics |
+| `airline.csv` | classic 144-month AirPassengers series | comparing against textbook baselines |
+| `live_feed.py` | appends one synthetic observation at a time | the live feedback loop |
+
+```bash
+uv run tfa data examples/retail_daily.csv
+uv run tfa run auto -d examples/retail_daily.csv -t revenue -n 14
+uv run tfa run croston -d examples/intermittent_demand.csv -t demand -n 14
+uv run tfa live auto --source examples/live.csv --interval 2
+```
 
 ## Data parsing
 
@@ -148,20 +170,26 @@ Supported URL forms:
 
 | Venue | URLs |
 | --- | --- |
-| Kalshi | `https://kalshi.com/markets/<series>`, `https://kalshi.com/markets/<series>/<slug>`, `https://kalshi.com/markets/<series>/<slug>/<market-ticker>`, `https://kalshi.com/events/<event-ticker>` |
-| Kalshi API | `https://api.elections.kalshi.com/trade-api/v2/markets/<ticker>`, `.../events/<event-ticker>`, `.../series/<series-ticker>` |
+| Kalshi | `https://kalshi.com/perps/<perps-ticker>`, `https://kalshi.com/markets/<series>`, `https://kalshi.com/markets/<series>/<slug>`, `https://kalshi.com/markets/<series>/<slug>/<market-ticker>`, `https://kalshi.com/events/<event-ticker>` |
+| Kalshi API | `https://api.elections.kalshi.com/trade-api/v2/markets/<ticker>`, `.../events/<event-ticker>`, `.../series/<series-ticker>`, `https://external-api.kalshi.com/trade-api/v2/margin/markets/<perps-ticker>`, `.../margin/trades?ticker=<perps-ticker>` |
 | Polymarket | `https://polymarket.com/event/<event-slug>`, `https://polymarket.com/event/<event-slug>/<market-slug>`, `https://polymarket.com/market/<market-slug>` |
-| Polymarket API | `https://gamma-api.polymarket.com/markets?slug=<slug>`, `https://gamma-api.polymarket.com/events?slug=<slug>`, `https://clob.polymarket.com/prices-history?market=<token-id>` |
+| Polymarket API | `https://gamma-api.polymarket.com/markets?slug=<slug>`, `https://gamma-api.polymarket.com/events?slug=<slug>`, `https://data-api.polymarket.com/v2/prices-history?tokenId=<token-id>` |
 
 What you get:
 
-- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. Event and series URLs pick the most liquid open market; pass a market ticker in the URL to be explicit. If candlesticks are empty, recent trade history is used as a fallback.
-- **Polymarket** — YES token price history from the CLOB as `price` in `[0, 1]`. Public CLOB history has no per-point volume, so Gamma's aggregate `volume`/`liquidity` are reported in the metadata instead.
+- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. Event and series URLs pick the most liquid open market; pass a market ticker in the URL to be explicit. If candlesticks are empty, recent trades are used as a fallback.
+- **Kalshi perps** — `/perps/<ticker>` pages (and `/margin/markets/...` API URLs) resolve through the read-only margin/perps API. Perps have no expiry, so event/series tickers are omitted. `price` is **USD per contract**, not a probability, plus `volume`, `open_interest`, `bid` and `ask`; metadata labels `market_type: perpetual`, the underlying ticker, contract size and the current mark price. `/markets/<ticker>` and `/events/<ticker>` links for a perps ticker fall back to the same API.
+- **Polymarket** — YES token price history from the data-api as `price` in `[0, 1]`. Public price history has no per-point volume, so Gamma's aggregate `volume`/`liquidity` are reported in the metadata instead.
 - A pandas `DatetimeIndex` (UTC) with numeric columns; `price` is the default target. `--target volume` (Kalshi) or `--target open_interest` selects another column.
+
+The data-api accepts absolute ranges of at most 15 days and expects epoch seconds, so `tfa` sends `start`/`end` for short windows and switches to `interval=max` (full history) for longer ones. Polymarket's old `clob.polymarket.com/prices-history` endpoint is retired (HTTP 410); old URLs are accepted as input but rewritten to the data-api.
 
 ```bash
 # Inspect the resolved series, schema and first rows.
 uv run tfa data 'https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc'
+
+# Perps pages work the same way; price is USD per contract.
+uv run tfa data 'https://kalshi.com/perps/kxgoldperp'
 
 # Forecast a market probability directly.
 uv run tfa run theta --data 'https://polymarket.com/event/<event-slug>' --horizon 12
@@ -191,8 +219,8 @@ print(series.frame.tail())
 
 Auth and rate limits:
 
-- Public reads normally need no credentials. Kalshi accepts optional RSA credentials via `KALSHI_API_KEY` and `KALSHI_API_SECRET` (PEM file path or PEM text) if a deployment requires signed requests; the optional `cryptography` package is then needed. `POLYMARKET_API_KEY` is only forwarded to the CLOB as `POLY_API_KEY` for gateways that expect it.
-- Kalshi documents roughly 10 requests/second per key/IP; Polymarket Gamma/CLOB limits are per endpoint and change over time. Keep `tfa live --interval` at 30 seconds or more, and use `--market-limit` to bound history requests.
+- Public reads need no credentials. Kalshi accepts optional RSA credentials via `KALSHI_API_KEY` and `KALSHI_API_SECRET` (PEM file path or PEM text) if a deployment requires signed requests; the optional `cryptography` package is then needed.
+- Kalshi documents roughly 10 requests/second per key/IP; Polymarket Gamma/Data limits are per endpoint and change over time. Keep `tfa live --interval` at 30 seconds or more, and use `--market-limit` to bound history requests.
 - Timeouts default to 15 seconds with two retries on 429/5xx and network errors. Exhausted network errors say so explicitly.
 
 > Market data is provided for research and forecasting only, not financial advice. It is read-only public data and may be delayed, incomplete or revised by the venue.
@@ -220,21 +248,39 @@ Every engine returns a point forecast plus 80% and 95% intervals, and is evaluat
 
 ### Catalog backends
 
-`tfa catalog` lists all 76 entries and labels each with the backend it needs:
+`tfa catalog` lists all 122 entries and labels each with the backend it needs:
 
 | Backend | Entries | Requirement |
 | --- | ---: | --- |
 | `builtin` | 17 | nothing beyond the core dependencies |
-| `hf` | 31 | `tfa[hf]`; checkpoints download on first run |
+| `hf` | 77 | `tfa[hf]`; checkpoints download on first run |
 | `neuralforecast` | 15 | `tfa[neural]` |
 | `statsforecast` | 10 | `tfa[stats]` |
 | `darts` | 3 | `tfa[darts]` |
 
-The foundation section follows the [Papers with Code *Time-series forecasting* task](https://paperswithcode.co/tasks/time-series-forecasting), including GIFT-Eval, BOOM, BOOMLET, TIME, fev-bench and QuitoBench entries:
+The foundation section follows the [Papers with Code *Time-series forecasting* task](https://paperswithcode.co/tasks/time-series-forecasting), including GIFT-Eval, BOOM, BOOMLET, TIME, fev-bench and QuitoBench entries. Families are expanded into their real size/variant checkpoints, so `tfa catalog --search chronos-3` shows Tiny, Mini, Small, Base and Large, and `--search toto` shows 4M, 22M, 313M, 1B, 2.5B and 2.5B-FT.
 
-`chronos-3-large`, `timestral-209m`, `t0-gamma`, `simons-297m`, `simons-178m`, `simons-60m`, `simons-25m`, `toto-2.0-2.5b`, `tirex-2`, `pathfm-300m`, `patchtst-fm-r1`, `timer-s1`, `chronos-2`, `flowstate-r1.1`, `tirex`, `timesfm-2.5`, `ttm-r3`, `moirai-2.0-r-small`, `toto-open-base-1.0`, `tempopfn`, `tabpfn-ts`, `timebraid-2.5b`, `kairos-50m`, `yinglong-300m`, `sundial-base-128m`, `reverso-small`, `intern-s2-preview-397b`, `tabpfn-3.5`, `tabsil-1.5`, `chronos-t5-large`, `timesfm-1.0`.
+| Family | Variants |
+| --- | --- |
+| Chronos-3 | Tiny 24.7M, Mini 46.4M, Small 155.6M, Base 473.4M, Large 1.5B |
+| Chronos-2 | 119M |
+| Chronos-T5 | Tiny, Mini, Small, Base, Large |
+| Chronos-Bolt | Tiny, Mini, Small, Base |
+| TimesFM | 1.0 200M, 2.0 500M, 2.5 200M, 3.0 |
+| Moirai | 1.0 Small/Base/Large, 1.1 Small/Base/Large, 2.0 R-Small, MoE Small/Base |
+| Toto | 2.0 4M/22M/313M/1B/2.5B/2.5B-FT, Open Base 1.0 |
+| Timestral | 5M, 28M, 123M, 209M |
+| Simons | 25M, 60M, 178M, 297M |
+| TiRex | 1.0, 1.1 GIFT-Eval, 2.0, 2.0 fev-bench, 2.0 GIFT-Eval zero-shot/pretrain |
+| TTM | R1, R2, R3, R3 fine-tuned |
+| PatchTST-FM | R1, R2 |
+| FlowState | R1, R1.1 |
+| YingLong | 6M, 50M, 110M, 300M |
+| PathFM | 75M, 125M, 300M |
+| TabPFN | TS, TS-3, 3.5, TabSil 1.5 |
+| Others | Sundial Base 128M, Timer-S1 8.3B, Kairos 50M, Reverso-Small, TimeBraid-2.5B, t0 gamma/beta, TempoPFN, Intern-S2-Preview 397B |
 
-Eight entries ship with a public checkpoint (`amazon/chronos-2`, `NX-AI/TiRex`, `google/timesfm-2.5-200m-pytorch`, `Salesforce/moirai-2.0-R-small`, `Datadog/Toto-Open-Base-1.0`, `thuml/sundial-base-128m`, `amazon/chronos-t5-large`, `google/timesfm-1.0-200m-pytorch`). The rest are selectable and can be pointed at any compatible repository:
+64 of the 77 foundation entries ship with a public checkpoint (for example `amazon/chronos-3-*`, `amazon/chronos-t5-*`, `Salesforce/moirai-*`, `Datadog/Toto-*`, `mistralai/Timestral-*`, `google/timesfm-*`, `NX-AI/TiRex-*`, `qcw2333/YingLong_*`). The other 13 are leaderboard entries whose weights are not public yet and stay selectable so you can point them at a repository when one appears:
 
 ```dockerfile
 FROM chronos-3-large
@@ -260,7 +306,7 @@ Recipes are declarative, like Ollama's:
 FROM holt_winters
 
 PARAM seasonality 24
-PARAM seasonal mul
+PARAM seasonal add
 
 TARGET sales
 HORIZON 24
@@ -291,8 +337,9 @@ Comments start with `#`. `tfa create --no-train` registers the recipe without fi
 The live loop watches a growing file or URL. On every change it:
 
 1. **scores** the predictions it made earlier against the newly arrived actuals;
-2. **absorbs** the new observations and emits the next forecast immediately;
-3. **refits or fine-tunes in a background thread** on the full updated series and hot-swaps the new engine in for the next cycle.
+2. **forecasts immediately with the weights that are currently loaded** — the old model is not mutated;
+3. **starts training a replacement in a background thread** on the full updated series, overlapping with the forecast;
+4. **swaps the replacement in** when it is ready and bumps the generation counter.
 
 ```bash
 tfa live theta --source live.csv --interval 5 --horizon 12
@@ -306,15 +353,14 @@ tfa live theta --source live.csv --interval 5 --horizon 12
 ✓ scored 2 prediction(s) on 2 new row(s)
    live: MASE 1.107 · MAE 3.36 · RMSE 3.625 · 80% coverage 100.00% · 95% coverage 100.00%
    2026-12-14T23:00:00  actual 109.82  predicted 105.10  error -4.72
-» update #1 (+2 rows)  sales +4  gen 0
-   next: 2026-12-15T01:00:00 → 109.82 [102.50…117.14] …
+» update #1 (+2 rows)  sales +4  gen 0  (old weights forecasting, replacement training)
+   next: 2026-12-15T01:00:00 → 105.10 [97.78…112.42] …
 ⚙ training in background: 51 rows, generation 0…
-✔ trained in 0.51s  generation 1  loss 28.58
+✔ trained in 0.51s  generation 1  swapped=true
    live: MASE 1.107 · MAE 3.36 · RMSE 3.625 · 80% coverage 100.00% · 95% coverage 100.00%
 ```
 
-- `naive`, `mean`, `drift`, `seasonal_naive`, `ses`, `holt`, `holt_winters`, `croston`, `ar`, `ridge`, `mlp`, `ensemble` and `auto` implement **online absorption**, so the first forecast after an update already reflects the new point.
-- Other engines keep serving the previous fit until the background trainer finishes; the swap is atomic and bumps the generation counter.
+- The update event carries the **previous generation** and the old forecast; the `trained` event carries the new generation and `swapped: true`. The next update is served by the new engine.
 - Predictions emitted during training are scored when their timestamps arrive, so the reported live metrics remain honest.
 - `--retrain-interval 30` debounces training on fast sources; `--no-retrain` disables training; `--no-save` leaves the store untouched; `--no-fit-initial` reuses stored weights; `--duration` and `--max-updates` bound a run.
 - `--emit always` also emits forecast events when the file has not changed.
@@ -332,7 +378,7 @@ uv run tfa live auto --source examples/live.csv --interval 2
 ## CLI reference
 
 ```text
-tfa run MODEL        forecast (auto-pull; --no-fit, --no-eval, --save)
+tfa run MODEL        forecast (auto-pull; --no-fit, --no-eval, --save, --chart spark|bars|both|none)
 tfa train MODEL      fit or fine-tune and persist (--holdout, --epochs, --lr, --finetune, --no-save)
 tfa live MODEL       live loop (--interval, --retrain-interval, --no-retrain, --duration, --max-updates)
 tfa create NAME -f   build a model from a Modelfile (--no-train, --force)
@@ -342,7 +388,7 @@ tfa ps               running forecast/train/live sessions
 tfa show MODEL       manifest, params, metrics, engine details, Modelfile
 tfa rm MODEL -y      remove a model
 tfa cp SRC DST       copy a model
-tfa catalog          browse all 76 models (--search, --family, --backend, --native)
+tfa catalog          browse all 122 models (--search, --family, --backend, --native)
 tfa data SOURCE      inspect auto-parsed data (-t, --freq, --time-column, --fill, --market-*)
 tfa serve            HTTP daemon (--host 127.0.0.1 --port 11435)
 tfa tui              terminal UI (-d, -m)
@@ -370,8 +416,8 @@ tfa serve --host 127.0.0.1 --port 11435
 ```bash
 curl -s localhost:11435/api/forecast -d '{
   "model": "auto",
-  "source": "examples/airline.csv",
-  "target": "passengers",
+  "source": "examples/retail_daily.csv",
+  "target": "revenue",
   "horizon": 12
 }' | jq '.values, .metrics'
 ```
@@ -395,11 +441,11 @@ for event in client.live("theta", "live.csv", horizon=6, retrain=True):
 
 ```bash
 tfa tui
-tfa tui --data examples/airline.csv --model auto
+tfa tui --data examples/retail_daily.csv --model auto
 ```
 
 - **Models** sidebar: select a local model, pull a catalog entry, refresh.
-- **Forecast** tab: data source, model, target and horizon; one-key run; interval table and sparkline.
+- **Forecast** tab: data source, model, target and horizon; one-key run; interval table, sparkline and termgraph bars.
 - **Live** tab: start and stop the feedback loop with a streaming log of feedback, forecasts and background training.
 - **Catalog** tab: search all entries by name, family or backend and pull one.
 - **Log** tab: errors and diagnostics.
@@ -433,8 +479,8 @@ HTTP daemon / client ──┘      │
                               │     adapters: hf / neuralforecast / statsforecast / darts
                               └── live.py
                                     FeedbackTracker  (score earlier forecasts)
-                                    absorb()         (instant online update)
-                                    trainer thread   (refit / fine-tune + hot swap)
+                                    old engine        (serves next forecast)
+                                    trainer thread   (fit replacement + swap)
 ```
 
 - `tfa/models/` — engines with a common `fit / predict / absorb / finetune / to_state` protocol.

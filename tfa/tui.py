@@ -25,19 +25,31 @@ from textual.widgets import (
 
 from . import catalog
 from .live import LiveOptions, LiveRunner
-from .render import human_number, metrics_line, spark_panel
+from .render import human_number, metrics_line, spark_panel, termgraph_forecast
 from .runtime import Runtime
 
 
 def _default_source() -> str:
     for candidate in (
+        "examples/retail_daily.csv",
+        "examples/web_traffic_hourly.csv",
         "examples/airline.csv",
-        "examples/sales.csv",
-        "examples/series.csv",
     ):
         if Path(candidate).is_file():
             return candidate
     return ""
+
+
+def _fmt_params(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if number >= 1e9:
+        return f"{number / 1e9:.1f}B"
+    if number >= 1e6:
+        return f"{number / 1e6:.1f}M"
+    return f"{number:.0f}"
 
 
 class TFAApp(App):
@@ -48,6 +60,7 @@ class TFAApp(App):
     #sidebar { width: 38; border: round #30363d; padding: 1; }
     #sidebar-title { text-style: bold; color: #58a6ff; }
     #main { border: round #30363d; padding: 1; }
+    #active-model { height: 1; padding: 0 0 1 0; color: #58a6ff; text-style: bold; }
     .row { height: 3; }
     Grid.form { grid-size: 2 2; grid-columns: 1fr 1fr; height: 6; }
     Input { border: tall #30363d; background: #0d1017; color: #e6edf3; }
@@ -55,6 +68,7 @@ class TFAApp(App):
     Button { margin: 0 1; }
     #forecast-summary { height: auto; padding: 1 0; color: #8b949e; }
     #chart { height: auto; padding: 1 0; }
+    #bars { height: auto; padding: 0 0 1 0; color: #8b949e; }
     DataTable { height: 1fr; }
     #live-log { height: 1fr; border: round #30363d; }
     #catalog-filter { margin-bottom: 1; }
@@ -85,6 +99,7 @@ class TFAApp(App):
         with Horizontal():
             with Vertical(id="sidebar"):
                 yield Label("MODELS", id="sidebar-title")
+                yield Static("active: none", id="active-model")
                 yield DataTable(id="models", cursor_type="row", zebra_stripes=True)
                 with Horizontal(classes="row"):
                     yield Button("refresh", id="refresh-models", variant="default")
@@ -103,6 +118,7 @@ class TFAApp(App):
                     yield Static(id="forecast-summary")
                     yield DataTable(id="forecast-table", zebra_stripes=True)
                     yield Static(id="chart")
+                    yield Static(id="bars")
                 with TabPane("Live", id="tab-live"):
                     with Grid(classes="form"):
                         yield Input(placeholder="growing file or URL", id="live-source")
@@ -122,7 +138,7 @@ class TFAApp(App):
         models = self.query_one("#models", DataTable)
         models.add_columns("NAME", "ENGINE", "TARGET")
         catalog_table = self.query_one("#catalog-table", DataTable)
-        catalog_table.add_columns("MODEL", "FAMILY", "BACKEND")
+        catalog_table.add_columns("MODEL", "FAMILY", "BACKEND", "PARAMS")
         self.query_one("#source", Input).value = self.default_source
         self.query_one("#live-source", Input).value = self.default_source
         self.query_one("#model", Input).value = self.default_model
@@ -145,6 +161,25 @@ class TFAApp(App):
         with contextlib.suppress(Exception):
             self.query_one("#status", Static).update(Text(message, style="dim"))
 
+    def _set_active(
+        self,
+        model: str | None,
+        mode: str = "",
+        generation: int | None = None,
+    ) -> None:
+        text = Text()
+        if not model:
+            text.append("active: none", style="dim")
+        else:
+            text.append("active: ", style="dim")
+            text.append(str(model), style="bold")
+            if generation is not None:
+                text.append(f"  gen {generation}", style="cyan")
+            if mode:
+                text.append(f"  [{mode}]", style="dim")
+        with contextlib.suppress(Exception):
+            self.query_one("#active-model", Static).update(text)
+
     def _refresh_models(self) -> None:
         table = self.query_one("#models", DataTable)
         table.clear()
@@ -163,7 +198,13 @@ class TFAApp(App):
         table.clear()
         self._catalog_models = catalog.search(query)
         for entry in self._catalog_models:
-            table.add_row(entry.label, entry.family, entry.backend, key=entry.id)
+            table.add_row(
+                entry.label,
+                entry.family,
+                entry.backend,
+                _fmt_params(entry.params_count),
+                key=entry.id,
+            )
         self._status(f"{len(self._catalog_models)} catalog model(s)")
 
     def _show_result(self, result: dict[str, Any]) -> None:
@@ -199,7 +240,10 @@ class TFAApp(App):
             )
         history = (item.get("history") or {}).get("values")
         self.query_one("#chart", Static).update(spark_panel(history, item.get("values"), width=64))
+        bars = termgraph_forecast(item.get("forecast") or [], width=52, limit=6)
+        self.query_one("#bars", Static).update(bars or "")
         self.query_one("#model", Input).value = str(item.get("model"))
+        self._set_active(str(item.get("model")), "forecast")
         self._log(
             Text(
                 f"forecast {item.get('target')} +{item.get('horizon')} with {item.get('model')}",
@@ -299,6 +343,7 @@ class TFAApp(App):
                     style="green",
                 ),
             )
+            self.call_from_thread(self._set_active, str(result.get("model")), "trained")
             if result.get("metrics"):
                 self.call_from_thread(
                     self._log, Text("  " + str(metrics_line(result["metrics"])), style="dim")
@@ -358,6 +403,7 @@ class TFAApp(App):
         )
         runner = LiveRunner(self.runtime, options)
         self.live_runner = runner
+        self._set_active(model, "live", 0)
         self._live_log(Text(f"starting live on {source}…", style="yellow"))
         self._live_worker(runner)
 
@@ -376,6 +422,11 @@ class TFAApp(App):
     def _on_live_event(self, event: dict[str, Any]) -> None:
         kind = event.get("event")
         if kind == "forecast":
+            self._set_active(
+                str(event.get("model") or ""),
+                "live",
+                int(event.get("generation") or 0),
+            )
             reason = event.get("reason")
             if reason == "initial":
                 self._live_log(
@@ -412,6 +463,11 @@ class TFAApp(App):
         elif kind == "training":
             self._live_log(Text("training in background…", style="yellow"))
         elif kind == "trained":
+            self._set_active(
+                str(event.get("model") or ""),
+                "live",
+                int(event.get("generation") or 0),
+            )
             self._live_log(
                 Text(
                     f"trained in {event.get('seconds')}s (generation {event.get('generation')})",
@@ -426,6 +482,7 @@ class TFAApp(App):
 
     def _live_finished(self) -> None:
         self.live_runner = None
+        self._set_active(None)
 
     def _stop_live(self) -> None:
         if self.live_runner is not None:

@@ -111,6 +111,9 @@ def test_live_runner_feedback_training_and_persistence(runtime, tmp_path: Path):
     forecast_events = [event for event in events if event["event"] == "forecast"]
     assert forecast_events[0]["reason"] == "initial"
     assert any(event.get("reason") == "update" for event in forecast_events)
+    update = next(event for event in forecast_events if event.get("reason") == "update")
+    assert update["training"] is True
+    assert update["values"] == forecast_events[0]["values"]
     assert "training" in kinds
     assert "trained" in kinds
     feedback = next(event for event in events if event["event"] == "feedback")
@@ -126,7 +129,7 @@ def test_live_runner_feedback_training_and_persistence(runtime, tmp_path: Path):
     assert manifest["metrics"]["n"] >= 1
 
 
-def test_live_runner_absorb_reports_and_no_retrain(runtime, tmp_path: Path):
+def test_live_runner_old_weights_then_swap(runtime, tmp_path: Path):
     path = tmp_path / "live.csv"
     _write_live_csv(path, 60)
     _append_rows(path, 2, delay=0.15)
@@ -145,8 +148,46 @@ def test_live_runner_absorb_reports_and_no_retrain(runtime, tmp_path: Path):
     assert not any(event["event"] == "training" for event in events)
     updates = [event for event in events if event.get("reason") == "update"]
     assert updates
-    assert updates[0]["absorbed"] is True
-    assert updates[0]["forecast"][0]["value"] != events[0]["forecast"][0]["value"]
+    # The old weights serve the first forecast: no in-place absorption.
+    assert updates[0]["training"] is False
+    assert updates[0]["values"] == events[0]["values"]
+
+
+def test_live_runner_trains_replacement_and_swaps(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 48)
+    latest_value = 135.0
+    append_thread = _append_rows(path, 1, delay=0.2)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.1,
+        retrain=True,
+        save=False,
+        train_timeout=20,
+    )
+    events: list[dict] = []
+    runner = LiveRunner(runtime, options)
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "trained":
+            runner.stop()
+
+    runner.run(callback)
+    append_thread.join(timeout=2)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    update = next(event for event in events if event.get("reason") == "update")
+    trained = next(event for event in events if event.get("event") == "trained")
+    assert update["training"] is True
+    assert update["generation"] == initial["generation"]
+    assert update["values"] == initial["values"]
+    assert trained["swapped"] is True
+    assert trained["generation"] >= 1
+    # The hot-swapped naive engine has seen the newly appended row.
+    assert runner.engine.last_ == pytest.approx(latest_value)
 
 
 def test_live_runner_initial_only_duration(runtime, tmp_path: Path):

@@ -63,6 +63,25 @@ def test_run_no_fit_no_eval(csv_path: Path, capsys):
     assert payload["metrics"] == {}
 
 
+def test_run_bars_chart(csv_path: Path, capsys):
+    code = main(
+        [
+            "run",
+            "theta",
+            "-d",
+            str(csv_path),
+            "--horizon",
+            "4",
+            "--chart",
+            "bars",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "▇" in out
+    assert "forecast" in out.lower()
+
+
 def test_train_list_show_and_run_saved(csv_path: Path, capsys):
     code = main(
         [

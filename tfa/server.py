@@ -281,7 +281,6 @@ class TFAHandler(BaseHTTPRequestHandler):
         data = self._data(body)
         if data is None:
             data = self._manifest_data(model)
-        manifest, _ = self.runtime.resolve(model)
         session = self.runtime.new_session(
             model,
             "forecast",
@@ -293,7 +292,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             result = self.runtime.forecast(
                 model,
                 data,
-                target=body.get("target") or manifest.get("target"),
+                target=body.get("target"),
                 horizon=body.get("horizon"),
                 params=body.get("params") or None,
                 fit=bool(body.get("fit", True)),

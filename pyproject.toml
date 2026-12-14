@@ -22,6 +22,7 @@ dependencies = [
   "pandas>=2.0",
   "rich>=13.7",
   "textual>=0.80",
+  "termgraph>=0.5",
 ]
 
 [project.optional-dependencies]

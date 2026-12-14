@@ -664,6 +664,32 @@ def _normalize(
     }
     if market_meta:
         meta["market"] = market_meta
+        status = str(market_meta.get("status") or "").lower()
+        title = str(market_meta.get("title") or "market")
+        if status in {"closed", "resolved", "settled"}:
+            warnings.append(f"market is closed/resolved: {title}")
+        if targets and targets[0] == "price":
+            target_values = values[targets[0]].to_numpy(dtype=float)
+            if target_values.size:
+                low, high = float(np.nanmin(target_values)), float(np.nanmax(target_values))
+                last = float(target_values[-1])
+                if high - low < 0.002 or last <= 0.001 or last >= 0.999:
+                    warnings.append(
+                        "market price is effectively resolved (near 0 or 1); forecasts are "
+                        "not informative"
+                    )
+                if high - low < 0.002 or last <= 0.001 or last >= 0.999:
+                    warnings.append(
+                        "market price is effectively resolved (near 0 or 1); forecasts are "
+                        "not informative"
+                    )
+                if "up or down" in title.lower() or (
+                    normalized in {"1min", "5min", "15min"} and len(values) < 500
+                ):
+                    warnings.append(
+                        "this is a short-horizon binary probability market, not the underlying "
+                        "asset price"
+                    )
     return SeriesData(
         frame=values,
         targets=targets,

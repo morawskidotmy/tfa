@@ -42,14 +42,20 @@ import pandas as pd
 USER_AGENT = "tfa/0.1 (time-series forecasting; read-only market data)"
 
 KALSHI_API_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+# Perps (perpetual futures / "margin" in the API) live under /margin on a
+# separate REST host.  The event-contract host above also serves these
+# read-only endpoints, but the documented production host is used by default.
+KALSHI_MARGIN_API_BASE = "https://external-api.kalshi.com/trade-api/v2"
 POLYMARKET_GAMMA_BASE = "https://gamma-api.polymarket.com"
-POLYMARKET_CLOB_BASE = "https://clob.polymarket.com"
+POLYMARKET_DATA_BASE = "https://data-api.polymarket.com"
 
 KALSHI_HOSTS = {
     "kalshi.com",
     "www.kalshi.com",
     "api.kalshi.com",
     "api.elections.kalshi.com",
+    "external-api.kalshi.com",
+    "external-api.demo.kalshi.co",
     "trading-api.kalshi.com",
     "demo-api.kalshi.co",
 }
@@ -67,6 +73,9 @@ DEFAULT_LIMIT = 1000
 MAX_LIMIT = 5000
 MAX_PAGES = 5
 PAGE_LIMIT = 200
+POLYMARKET_PAGE_LIMIT = 500
+POLYMARKET_MAX_PAGES = 10
+POLYMARKET_MAX_RANGE = timedelta(days=14)
 KALSHI_PERIODS = (1, 60, 1440)
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _MARKET_TICKER = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}$")
@@ -74,7 +83,7 @@ _EVENT_TICKER = re.compile(r"^[A-Za-z0-9]+-[A-Za-z0-9]+$")
 
 RATE_LIMIT_NOTE = (
     "Public read-only data; tfa never sends orders. Kalshi's trading API is "
-    "documented around 10 requests/s per key/IP; Polymarket Gamma/CLOB limits "
+    "documented around 10 requests/s per key/IP; Polymarket Gamma/Data limits "
     "are per endpoint and can change. Poll live markets gently (>=30s) and use "
     "--market-limit to keep history requests small."
 )
@@ -216,22 +225,57 @@ def _detect_kalshi(url: str, parsed: urllib.parse.ParseResult) -> MarketRef:
         except ValueError:
             start = segments.index("trade-api") + 1
         rest = segments[start:]
-        if rest and rest[0] in {"markets", "market"} and len(rest) >= 2:
+        head = rest[0].lower() if rest else ""
+        if head == "margin" and len(rest) >= 2:
+            # Perps REST namespace: /margin/markets[/<ticker>], /margin/trades.
+            section = rest[1].lower()
+            if section in {"markets", "market"}:
+                if len(rest) >= 3 and rest[2].lower() not in {"candlesticks", "trades"}:
+                    market = rest[2]
+                    kind = "perps"
+                else:
+                    market = (
+                        query.get("ticker")
+                        or query.get("tickers")
+                        or query.get("market_ticker")
+                        or query.get("market")
+                    )
+                    kind = "perps" if market else "page"
+            elif section == "trades":
+                market = query.get("ticker") or query.get("market_ticker") or query.get("market")
+                kind = "perps" if market else "page"
+        elif head in {"markets", "market"} and len(rest) >= 2:
             market = rest[1]
             kind = "market"
-        elif rest and rest[0] in {"events", "event"} and len(rest) >= 2:
+        elif head in {"events", "event"} and len(rest) >= 2:
             event = rest[1]
             kind = "event"
-        elif rest and rest[0] == "series" and len(rest) >= 4 and rest[2] == "markets":
+        elif head == "series" and len(rest) >= 4 and rest[2] == "markets":
             series = rest[1]
             market = rest[3]
             kind = "market"
-        elif rest and rest[0] == "series" and len(rest) >= 2:
+        elif head == "series" and len(rest) >= 2:
             series = rest[1]
             kind = "series"
     elif _host(parsed).endswith("kalshi.com") and segments:
         head = segments[0].lower()
-        if head in {"markets", "market"}:
+        if head == "perps":
+            if len(segments) >= 2:
+                candidate = segments[1]
+                lowered = candidate.lower()
+                if lowered in {"categories", "explore"}:
+                    kind = "page"
+                elif lowered in {"markets", "market"} and len(segments) >= 3:
+                    market, kind = segments[2], "perps"
+                elif lowered in {"markets", "market", "series"}:
+                    kind = "page"
+                else:
+                    market, kind = candidate, "perps"
+            else:
+                # The perps index has no single market; query params may still
+                # name one (for example ?ticker=KXGOLDPERP).
+                kind = "perps"
+        elif head in {"markets", "market"}:
             if len(segments) == 2:
                 candidate = segments[1]
                 if _is_market_ticker(candidate):
@@ -255,16 +299,25 @@ def _detect_kalshi(url: str, parsed: urllib.parse.ParseResult) -> MarketRef:
         elif head in {"s", "m", "share", "r"}:
             kind = "short"
 
-    market = market or query.get("market_ticker") or query.get("market") or query.get("ticker")
+    market = (
+        market
+        or query.get("market_ticker")
+        or query.get("market")
+        or query.get("ticker")
+        or query.get("tickers")
+    )
+    if market and "," in market:
+        market = market.split(",", 1)[0].strip()
     event = event or query.get("event_ticker") or query.get("event")
     series = series or query.get("series_ticker") or query.get("series")
     token = query.get("token_id") or query.get("token")
-    if market and _is_market_ticker(market):
-        kind = "market"
-    elif event:
-        kind = "event"
-    elif series:
-        kind = "series"
+    if kind != "perps":
+        if market and _is_market_ticker(market):
+            kind = "market"
+        elif event:
+            kind = "event"
+        elif series:
+            kind = "series"
     return MarketRef(
         provider="kalshi",
         url=url,
@@ -319,13 +372,18 @@ def _detect_polymarket(url: str, parsed: urllib.parse.ParseResult) -> MarketRef:
             else:
                 event = query.get("slug") or query.get("id")
         token = query.get("clob_token_ids") or query.get("clob_token_id")
-    elif host == "clob.polymarket.com":
-        if "prices-history" in segments or "prices_history" in segments:
-            kind = "token"
-            token = query.get("market") or query.get("token_id") or query.get("token")
-        elif "book" in segments:
-            kind = "token"
-            token = query.get("token_id") or query.get("market")
+    elif host in {"data-api.polymarket.com", "clob.polymarket.com"} and (
+        "prices-history" in segments or "prices_history" in segments
+    ):
+        # The CLOB path is retired but still accepted as an input URL; the
+        # adapter rewrites it to the data-api endpoint.
+        kind = "token"
+        token = (
+            query.get("tokenid")
+            or query.get("token_id")
+            or query.get("token")
+            or query.get("market")
+        )
 
     if token:
         kind = "token" if not market else kind
@@ -390,7 +448,11 @@ def _error_text(body: str) -> str:
         for key in ("error", "message", "detail", "error_message"):
             value = payload.get(key)
             if value:
-                return str(value)[:300]
+                text = str(value)[:300]
+                migration = payload.get("migration")
+                if migration:
+                    text = f"{text} (migration: {migration})"
+                return text
     return body.strip()[:300]
 
 
@@ -452,12 +514,16 @@ def _kalshi_base() -> str:
     return _env_base("KALSHI_API_BASE", KALSHI_API_BASE)
 
 
+def _kalshi_margin_base() -> str:
+    return _env_base("KALSHI_MARGIN_API_BASE", KALSHI_MARGIN_API_BASE)
+
+
 def _gamma_base() -> str:
     return _env_base("POLYMARKET_GAMMA_BASE", POLYMARKET_GAMMA_BASE)
 
 
-def _clob_base() -> str:
-    return _env_base("POLYMARKET_CLOB_BASE", POLYMARKET_CLOB_BASE)
+def _data_base() -> str:
+    return _env_base("POLYMARKET_DATA_BASE", POLYMARKET_DATA_BASE)
 
 
 def _private_key_material(secret: str) -> str:
@@ -533,6 +599,26 @@ def _kalshi_get(
     )
 
 
+def _kalshi_margin_get(
+    path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float,
+    retries: int,
+) -> Any:
+    """Read-only GET against the perps/margin namespace (public data)."""
+    base = _kalshi_margin_base()
+    sign_path = urllib.parse.urlparse(base).path.rstrip("/") + path
+    return _get_json(
+        f"{base}{path}",
+        params=params,
+        headers=_kalshi_headers("GET", sign_path),
+        timeout=timeout,
+        retries=retries,
+        service="Kalshi perps",
+    )
+
+
 def _gamma_get(
     path: str,
     params: dict[str, Any] | None = None,
@@ -549,25 +635,19 @@ def _gamma_get(
     )
 
 
-def _clob_get(
+def _data_get(
     path: str,
     params: dict[str, Any] | None = None,
     *,
     timeout: float,
     retries: int,
 ) -> Any:
-    headers: dict[str, str] = {}
-    api_key = os.environ.get("POLYMARKET_API_KEY", "").strip()
-    if api_key:
-        # Public CLOB reads ignore this, but some private gateways expect it.
-        headers["POLY_API_KEY"] = api_key
     return _get_json(
-        f"{_clob_base()}{path}",
+        f"{_data_base()}{path}",
         params=params,
-        headers=headers,
         timeout=timeout,
         retries=retries,
-        service="Polymarket CLOB",
+        service="Polymarket Data",
     )
 
 
@@ -647,22 +727,30 @@ def _price_to_prob(value: Any) -> float | None:
 
 
 def _close_price(obj: Any, *, cents: bool = True) -> float | None:
+    """Extract a probability from an old (cents) or new (dollars) price object."""
     if isinstance(obj, dict):
-        close = _num(obj.get("close"))
-        mean = _num(obj.get("mean"))
-        previous = _num(obj.get("previous"))
-        if close is not None and close > 0:
-            value = close
-        elif mean is not None and mean > 0:
-            value = mean
-        elif previous is not None and previous > 0:
-            value = previous
-        else:
-            value = close if close is not None else mean
+        value: float | None = None
+        for key, key_is_cents in (
+            ("close_dollars", False),
+            ("mean_dollars", False),
+            ("previous_dollars", False),
+            ("last_dollars", False),
+            ("close", True),
+            ("mean", True),
+            ("previous", True),
+            ("last", True),
+        ):
+            number = _num(obj.get(key))
+            if number is not None and number > 0:
+                value = number
+                cents = cents and key_is_cents
+                break
+        if value is None:
+            return None
     else:
         value = _num(obj)
-    if value is None:
-        return None
+        if value is None:
+            return None
     if cents:
         value /= 100.0
     return min(1.0, max(0.0, value))
@@ -676,8 +764,20 @@ def _market_active(market: dict[str, Any]) -> bool:
 
 
 def _market_rank(market: dict[str, Any]) -> tuple[int, float, float]:
-    volume = _num(market.get("volume")) or _num(market.get("volume24hr")) or 0.0
-    liquidity = _num(market.get("liquidity")) or _num(market.get("liquidityNum")) or 0.0
+    volume = (
+        _num(market.get("volume"))
+        or _num(market.get("volume_fp"))
+        or _num(market.get("volume24hr"))
+        or _num(market.get("volume_24h_fp"))
+        or 0.0
+    )
+    liquidity = (
+        _num(market.get("liquidity"))
+        or _num(market.get("liquidityNum"))
+        or _num(market.get("open_interest"))
+        or _num(market.get("open_interest_fp"))
+        or 0.0
+    )
     return (1 if _market_active(market) else 0, volume, liquidity)
 
 
@@ -720,6 +820,47 @@ def _kalshi_market(ticker: str, *, timeout: float, retries: int) -> dict[str, An
     if isinstance(payload, dict) and isinstance(payload.get("market"), dict):
         return payload["market"]
     return payload if isinstance(payload, dict) and payload.get("ticker") else None
+
+
+def _kalshi_margin_market(ticker: str, *, timeout: float, retries: int) -> dict[str, Any] | None:
+    """A perps ("margin") market, or ``None`` when the ticker is not one."""
+    try:
+        payload = _kalshi_margin_get(
+            f"/margin/markets/{urllib.parse.quote(ticker, safe='')}",
+            timeout=timeout,
+            retries=retries,
+        )
+    except MarketNotFoundError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("market"), dict):
+        return payload["market"]
+    return payload if isinstance(payload, dict) and payload.get("ticker") else None
+
+
+def _kalshi_margin_markets(
+    *, status: str | None = None, timeout: float, retries: int
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"limit": PAGE_LIMIT}
+    if status:
+        params["status"] = status
+    markets: list[dict[str, Any]] = []
+    cursor = ""
+    for _ in range(MAX_PAGES):
+        if cursor:
+            params["cursor"] = cursor
+        payload = _kalshi_margin_get(
+            "/margin/markets", params=params, timeout=timeout, retries=retries
+        )
+        if not isinstance(payload, dict):
+            break
+        batch = payload.get("markets")
+        if not isinstance(batch, list):
+            break
+        markets.extend(item for item in batch if isinstance(item, dict))
+        cursor = str(payload.get("cursor") or "")
+        if not cursor or not batch:
+            break
+    return markets
 
 
 def _kalshi_event(
@@ -775,18 +916,48 @@ def _kalshi_markets(
 def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
     market_obj: dict[str, Any] | None = None
     event_obj: dict[str, Any] | None = None
-    if ref.market:
+    perps = ref.kind == "perps"
+    if ref.market and perps:
+        # A /perps/<ticker> page is authoritative: the ticker is a perps
+        # market, so consult /margin first (a regular /markets lookup 404s).
+        market_obj = _kalshi_margin_market(ref.market.upper(), timeout=timeout, retries=retries)
+        if market_obj is None:
+            market_obj = _kalshi_market(ref.market.upper(), timeout=timeout, retries=retries)
+            perps = False
+        if market_obj is None:
+            raise MarketNotFoundError(
+                f"Kalshi perps market {ref.market!r} was not found; check the ticker in the URL"
+            )
+    elif ref.market:
         market_obj = _kalshi_market(ref.market.upper(), timeout=timeout, retries=retries)
+        if market_obj is None:
+            # Newer /markets/<ticker> and API URLs may point at a perps market.
+            margin_obj = _kalshi_margin_market(ref.market.upper(), timeout=timeout, retries=retries)
+            if margin_obj is not None:
+                market_obj, perps = margin_obj, True
         if market_obj is None:
             raise MarketNotFoundError(
                 f"Kalshi market {ref.market!r} was not found; check the ticker in the URL"
             )
     if market_obj is None and ref.event:
         event_ticker = ref.event.upper()
-        event_obj, markets = _kalshi_event(event_ticker, timeout=timeout, retries=retries)
+        try:
+            event_obj, markets = _kalshi_event(event_ticker, timeout=timeout, retries=retries)
+        except MarketNotFoundError:
+            event_obj, markets = None, []
         if not markets:
             markets = _kalshi_markets(event=event_ticker, timeout=timeout, retries=retries)
-        market_obj = _pick_market(markets)
+        if markets:
+            market_obj = _pick_market(markets)
+        else:
+            # /events/<ticker> redirects to /markets/<ticker> for perps.
+            margin_obj = _kalshi_margin_market(event_ticker, timeout=timeout, retries=retries)
+            if margin_obj is not None:
+                market_obj, perps = margin_obj, True
+            else:
+                raise MarketNotFoundError(
+                    f"Kalshi event {ref.event!r} has no markets in the API response"
+                )
     if market_obj is None and ref.series:
         series_ticker = ref.series.upper()
         markets = _kalshi_markets(
@@ -794,25 +965,49 @@ def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
         )
         if not markets:
             markets = _kalshi_markets(series=series_ticker, timeout=timeout, retries=retries)
-        market_obj = _pick_market(markets)
+        if markets:
+            market_obj = _pick_market(markets)
+        else:
+            # The series endpoint also lists perps series (for example
+            # KXGOLDPERP), but their markets only exist under /margin.
+            margin_obj = _kalshi_margin_market(series_ticker, timeout=timeout, retries=retries)
+            if margin_obj is not None:
+                market_obj, perps = margin_obj, True
+            else:
+                raise MarketNotFoundError(
+                    f"Kalshi series {ref.series!r} has no markets in the API response"
+                )
     if market_obj is None:
         raise MarketError(
             "could not find a Kalshi market in that URL. Supported forms include "
-            "https://kalshi.com/markets/<series>/<slug>[/<market-ticker>], "
-            "https://kalshi.com/events/<event-ticker>, and "
-            "https://api.elections.kalshi.com/trade-api/v2/markets/<ticker>."
+            "https://kalshi.com/perps/<perps-ticker>, "
+            "https://kalshi.com/markets/<series>[/<slug>[/<market-ticker>]], "
+            "https://kalshi.com/events/<event-ticker>, "
+            "https://api.elections.kalshi.com/trade-api/v2/markets/<ticker>, and "
+            "https://external-api.kalshi.com/trade-api/v2/margin/markets/<perps-ticker>."
         )
 
     ticker = str(market_obj.get("ticker") or ref.market or "").strip()
     if not ticker:
         raise MarketError("Kalshi returned a market without a ticker")
-    event_ticker = str(market_obj.get("event_ticker") or ref.event or "").strip() or None
-    series_ticker = str(market_obj.get("series_ticker") or ref.series or "").strip() or None
-    if not series_ticker and event_ticker:
-        event_obj = event_obj or _kalshi_event(event_ticker, timeout=timeout, retries=retries)[0]
-        series_ticker = str(event_obj.get("series_ticker") or "").strip() or None
-    if not series_ticker and event_ticker and "-" in event_ticker:
-        series_ticker = event_ticker.rsplit("-", 1)[0]
+    is_perp = perps or ("event_ticker" not in market_obj and "contract_size" in market_obj)
+    if is_perp:
+        event_ticker = None
+        series_ticker = None
+    else:
+        event_ticker = (
+            str(market_obj.get("event_ticker") or ref.event or "").strip().upper() or None
+        )
+        series_ticker = (
+            str(market_obj.get("series_ticker") or ref.series or "").strip().upper() or None
+        )
+        if not series_ticker and event_ticker:
+            event_obj = (
+                event_obj or _kalshi_event(event_ticker, timeout=timeout, retries=retries)[0]
+            )
+            series_ticker = str(event_obj.get("series_ticker") or "").strip().upper() or None
+        if not series_ticker and event_ticker and "-" in event_ticker:
+            series_ticker = event_ticker.rsplit("-", 1)[0]
 
     title = (
         str(
@@ -826,11 +1021,24 @@ def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
     status = str(market_obj.get("status") or "").strip() or None
     open_time = _to_datetime(market_obj.get("open_time"))
     close_time = _to_datetime(market_obj.get("close_time") or market_obj.get("expiration_time"))
-    meta = {
+    meta: dict[str, Any] = {
         "yes_sub_title": market_obj.get("yes_sub_title"),
         "no_sub_title": market_obj.get("no_sub_title"),
         "url": ref.url,
     }
+    if is_perp:
+        meta.update(
+            {
+                "market_type": "perpetual",
+                "price_unit": "USD per contract",
+                "asset_class": market_obj.get("asset_class"),
+                "underlying_ticker": market_obj.get("underlying_ticker"),
+                "contract_size": _num(market_obj.get("contract_size")),
+                "underlying_multiplier": _num(market_obj.get("underlying_multiplier")),
+                "volume_24h": _num(market_obj.get("volume_24h")),
+                "mark_price": _perp_price(market_obj.get("settlement_mark_price")),
+            }
+        )
     return Market(
         provider="kalshi",
         market_id=ticker,
@@ -842,9 +1050,11 @@ def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
         status=status,
         open_time=open_time,
         close_time=close_time,
-        volume=_num(market_obj.get("volume")),
+        volume=_num(market_obj.get("volume")) or _num(market_obj.get("volume_fp")),
         liquidity=_num(market_obj.get("liquidity")),
-        open_interest=_num(market_obj.get("open_interest")),
+        open_interest=(
+            _num(market_obj.get("open_interest")) or _num(market_obj.get("open_interest_fp"))
+        ),
         meta=meta,
     )
 
@@ -883,6 +1093,8 @@ def _candle_frame(candles: list[Any]) -> pd.DataFrame:
         stamp = _to_datetime(candle.get("end_period_ts") or candle.get("ts"))
         if stamp is None:
             continue
+        bid = _close_price(candle.get("yes_bid"))
+        ask = _close_price(candle.get("yes_ask"))
         price = _close_price(candle.get("price"))
         if price is None:
             price = _close_price(
@@ -891,17 +1103,19 @@ def _candle_frame(candles: list[Any]) -> pd.DataFrame:
                     "mean": candle.get("mean_price"),
                 }
             )
+        if price is None and bid is not None and ask is not None:
+            price = (bid + ask) / 2.0
+        if price is None and bid is not None:
+            price = bid
         if price is None:
             continue
-        row: dict[str, Any] = {"timestamp": stamp, "price": price}
-        volume = _num(candle.get("volume"))
+        row: dict[str, Any] = {"timestamp": stamp, "price": min(1.0, max(0.0, price))}
+        volume = _num(candle.get("volume")) or _num(candle.get("volume_fp"))
         if volume is not None:
             row["volume"] = volume
-        interest = _num(candle.get("open_interest"))
+        interest = _num(candle.get("open_interest")) or _num(candle.get("open_interest_fp"))
         if interest is not None:
             row["open_interest"] = interest
-        bid = _close_price(candle.get("yes_bid"))
-        ask = _close_price(candle.get("yes_ask"))
         if bid is not None:
             row["yes_bid"] = bid
         if ask is not None:
@@ -918,11 +1132,18 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
     for trade in history:
         if not isinstance(trade, dict):
             continue
-        stamp = _to_datetime(trade.get("created_ts") or trade.get("ts") or trade.get("trade_time"))
+        stamp = _to_datetime(
+            trade.get("created_ts")
+            or trade.get("created_time")
+            or trade.get("ts")
+            or trade.get("trade_time")
+        )
         if stamp is None:
             continue
         price = _price_to_prob(
-            trade.get("yes_price")
+            trade.get("yes_price_dollars")
+            if trade.get("yes_price_dollars") is not None
+            else trade.get("yes_price")
             if trade.get("yes_price") is not None
             else trade.get("price")
             if trade.get("price") is not None
@@ -930,7 +1151,9 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
         )
         if price is None:
             continue
-        volume = _num(trade.get("count")) or _num(trade.get("volume"))
+        volume = (
+            _num(trade.get("count")) or _num(trade.get("count_fp")) or _num(trade.get("volume"))
+        )
         rows.append({"timestamp": stamp, "price": price, "volume": volume})
     if not rows:
         return pd.DataFrame()
@@ -942,16 +1165,20 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
     return out
 
 
-def _kalshi_history(ticker: str, *, limit: int, timeout: float, retries: int) -> pd.DataFrame:
+def _kalshi_trades(ticker: str, *, limit: int, timeout: float, retries: int) -> pd.DataFrame:
+    """Recent trades for a market (Kalshi replaced /markets/{ticker}/history)."""
     records: list[Any] = []
-    params: dict[str, Any] = {"limit": min(1000, max(1, limit))}
+    params: dict[str, Any] = {
+        "ticker": ticker,
+        "limit": min(1000, max(1, limit)),
+    }
     cursor = ""
     for _ in range(MAX_PAGES):
         if cursor:
             params["cursor"] = cursor
         try:
             payload = _kalshi_get(
-                f"/markets/{urllib.parse.quote(ticker, safe='')}/history",
+                "/markets/trades",
                 params=params,
                 timeout=timeout,
                 retries=retries,
@@ -960,12 +1187,12 @@ def _kalshi_history(ticker: str, *, limit: int, timeout: float, retries: int) ->
             return pd.DataFrame()
         if not isinstance(payload, dict):
             break
-        history = payload.get("history")
-        if not isinstance(history, list):
+        trades = payload.get("trades")
+        if not isinstance(trades, list):
             break
-        records.extend(history)
+        records.extend(trades)
         cursor = str(payload.get("cursor") or "")
-        if not cursor or not history:
+        if not cursor or not trades:
             break
     frame = _history_frame(records)
     return frame.tail(limit) if not frame.empty else frame
@@ -1020,7 +1247,7 @@ def _fetch_kalshi(
     candles = candles_payload.get("candlesticks") if isinstance(candles_payload, dict) else None
     frame = _candle_frame(candles if isinstance(candles, list) else [])
     if frame.empty:
-        frame = _kalshi_history(
+        frame = _kalshi_trades(
             market.market_ticker, limit=max_points, timeout=timeout, retries=retries
         )
     if frame.empty:
@@ -1028,6 +1255,171 @@ def _fetch_kalshi(
             f"Kalshi returned no price history for {market.market_ticker!r}. "
             "The market may not have traded yet, or it may be too new for "
             "candlesticks; try a wider --market-start or another market."
+        )
+    return frame.tail(max_points)
+
+
+# ---------------------------------------------------------------------------
+# Kalshi perps (perpetual futures, /margin namespace)
+# ---------------------------------------------------------------------------
+def _perp_price(value: Any) -> float | None:
+    """A perps price in USD (not a probability, never clamped to cents)."""
+    if isinstance(value, dict):
+        for key in ("close", "mean", "previous", "open", "last", "price"):
+            number = _num(value.get(key))
+            if number is not None:
+                return number
+        return None
+    return _num(value)
+
+
+def _perp_candle_frame(candles: list[Any]) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    for candle in candles:
+        if not isinstance(candle, dict):
+            continue
+        stamp = _to_datetime(candle.get("end_period_ts") or candle.get("ts"))
+        if stamp is None:
+            continue
+        price = _perp_price(candle.get("price"))
+        bid = _perp_price(candle.get("bid"))
+        ask = _perp_price(candle.get("ask"))
+        if price is None and bid is not None and ask is not None:
+            price = (bid + ask) / 2.0
+        if price is None:
+            price = bid if bid is not None else ask
+        if price is None:
+            continue
+        row: dict[str, Any] = {"timestamp": stamp, "price": price}
+        volume = _num(candle.get("volume")) or _num(candle.get("volume_fp"))
+        if volume is not None:
+            row["volume"] = volume
+        interest = _num(candle.get("open_interest")) or _num(candle.get("open_interest_fp"))
+        if interest is not None:
+            row["open_interest"] = interest
+        if bid is not None:
+            row["bid"] = bid
+        if ask is not None:
+            row["ask"] = ask
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows).set_index("timestamp").sort_index()
+    return frame[~frame.index.duplicated(keep="last")]
+
+
+def _perp_history_frame(trades: list[Any]) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    for trade in trades:
+        if not isinstance(trade, dict):
+            continue
+        stamp = _to_datetime(
+            trade.get("created_time")
+            or trade.get("created_ts")
+            or trade.get("ts")
+            or trade.get("trade_time")
+        )
+        if stamp is None:
+            continue
+        price = _perp_price(
+            trade.get("price")
+            if trade.get("price") is not None
+            else trade.get("price_dollars")
+            if trade.get("price_dollars") is not None
+            else trade.get("last_price")
+        )
+        if price is None:
+            continue
+        volume = (
+            _num(trade.get("count")) or _num(trade.get("count_fp")) or _num(trade.get("volume"))
+        )
+        rows.append({"timestamp": stamp, "price": price, "volume": volume})
+    if not rows:
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows).set_index("timestamp").sort_index()
+    grouped = frame.groupby(level=0)
+    out = pd.DataFrame({"price": grouped["price"].last()})
+    if frame["volume"].notna().any():
+        out["volume"] = grouped["volume"].sum(min_count=1)
+    return out
+
+
+def _kalshi_margin_trades(ticker: str, *, limit: int, timeout: float, retries: int) -> pd.DataFrame:
+    records: list[Any] = []
+    params: dict[str, Any] = {"ticker": ticker, "limit": min(1000, max(1, limit))}
+    cursor = ""
+    for _ in range(MAX_PAGES):
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            payload = _kalshi_margin_get(
+                "/margin/trades", params=params, timeout=timeout, retries=retries
+            )
+        except MarketNotFoundError:
+            return pd.DataFrame()
+        if not isinstance(payload, dict):
+            break
+        trades = payload.get("trades")
+        if not isinstance(trades, list):
+            break
+        records.extend(trades)
+        cursor = str(payload.get("cursor") or "")
+        if not cursor or not trades:
+            break
+    frame = _perp_history_frame(records)
+    return frame.tail(limit) if not frame.empty else frame
+
+
+def _fetch_kalshi_perps(
+    market: Market,
+    *,
+    limit: int,
+    start: Any,
+    end: Any,
+    interval: str | int | None,
+    timeout: float,
+    retries: int,
+) -> pd.DataFrame:
+    if not market.market_ticker:
+        raise MarketError(f"Kalshi perps market {market.market_id!r} has no ticker")
+    ticker = market.market_ticker.upper()
+    now = _utc_now()
+    end_dt = _to_datetime(end)
+    if end_dt is None or end_dt > now:
+        end_dt = now
+    start_dt = _to_datetime(start) or market.open_time or (end_dt - timedelta(days=365))
+    if start_dt >= end_dt:
+        start_dt = end_dt - timedelta(days=1)
+
+    period = _interval_minutes(interval)
+    if period is None:
+        period = _choose_period(start_dt, end_dt, limit)
+    elif period not in KALSHI_PERIODS:
+        raise MarketError(f"Kalshi candlesticks support 1m, 1h or 1d intervals, not {interval!r}")
+    max_points = max(1, min(limit, MAX_LIMIT))
+    span_minutes = (end_dt - start_dt).total_seconds() / 60.0
+    if span_minutes / period > max_points:
+        start_dt = end_dt - timedelta(minutes=period * max_points)
+
+    payload = _kalshi_margin_get(
+        f"/margin/markets/{urllib.parse.quote(ticker, safe='')}/candlesticks",
+        params={
+            "start_ts": int(start_dt.timestamp()),
+            "end_ts": int(end_dt.timestamp()),
+            "period_interval": period,
+        },
+        timeout=timeout,
+        retries=retries,
+    )
+    candles = payload.get("candlesticks") if isinstance(payload, dict) else None
+    frame = _perp_candle_frame(candles if isinstance(candles, list) else [])
+    if frame.empty:
+        frame = _kalshi_margin_trades(ticker, limit=max_points, timeout=timeout, retries=retries)
+    if frame.empty:
+        raise MarketError(
+            f"Kalshi returned no price history for perps market {ticker!r}. "
+            "The market may be too new for candlesticks; try a wider "
+            "--market-start or another perps market."
         )
     return frame.tail(max_points)
 
@@ -1153,7 +1545,7 @@ def _resolve_polymarket(
             "https://polymarket.com/event/<slug>[/<market-slug>], "
             "https://polymarket.com/market/<slug>, "
             "https://gamma-api.polymarket.com/markets?slug=<slug>, and "
-            "https://clob.polymarket.com/prices-history?market=<token-id>."
+            "https://data-api.polymarket.com/v2/prices-history?tokenId=<token-id>."
         )
 
     tokens = [str(token) for token in _as_list(market_obj.get("clobTokenIds"))]
@@ -1231,54 +1623,90 @@ def _fetch_polymarket(
         raise MarketError(f"Polymarket market {market.market_id!r} has no CLOB token id")
     now = _utc_now()
     end_dt = _to_datetime(end)
-    start_dt = _to_datetime(start)
+    requested_start = _to_datetime(start)
+    start_dt = requested_start
     fidelity = _interval_minutes(interval)
-    params: dict[str, Any] = {"market": market.token_id}
-    if start_dt is None and end_dt is None and fidelity is not None:
-        end_dt = now
-        start_dt = end_dt - timedelta(minutes=fidelity * max(1, limit))
-    if start_dt is not None or end_dt is not None:
-        if end_dt is None:
-            end_dt = now
-        if start_dt is None:
-            span = (fidelity or 1440) * max(1, limit)
-            start_dt = end_dt - timedelta(minutes=span)
-        if start_dt >= end_dt:
-            start_dt = end_dt - timedelta(minutes=1440)
-        if fidelity is None:
-            fidelity = _choose_fidelity((end_dt - start_dt).total_seconds() / 60.0, limit)
-        params["startTs"] = int(start_dt.timestamp())
-        params["endTs"] = int(end_dt.timestamp())
-        params["fidelity"] = fidelity
-    else:
-        params["interval"] = "max"
-        params["fidelity"] = fidelity or 1440
+    max_points = max(1, min(limit, MAX_LIMIT))
 
-    payload = _clob_get("/prices-history", params=params, timeout=timeout, retries=retries)
-    history = payload.get("history") if isinstance(payload, dict) else None
+    if end_dt is None or end_dt > now:
+        end_dt = now
+    if start_dt is None:
+        if fidelity is not None:
+            start_dt = end_dt - timedelta(minutes=fidelity * max_points)
+        elif market.open_time is not None and market.open_time < end_dt:
+            start_dt = market.open_time
+        else:
+            start_dt = end_dt - timedelta(days=365)
+    if start_dt >= end_dt:
+        start_dt = end_dt - timedelta(days=1)
+
+    span = end_dt - start_dt
+    if fidelity is None:
+        fidelity = _choose_fidelity(span.total_seconds() / 60.0, max_points)
+
+    params: dict[str, Any] = {"tokenId": market.token_id}
+    if span <= POLYMARKET_MAX_RANGE:
+        # The data-api accepts absolute ranges of at most 15 days, in epoch
+        # seconds (ISO strings are rejected).
+        params["start"] = int(start_dt.timestamp())
+        params["end"] = int(end_dt.timestamp())
+        bucket_floor = 60
+    else:
+        # Longer histories are only available through interval=max. The API
+        # still applies its own retention floors to fine-grained buckets.
+        params["interval"] = "max"
+        bucket_floor = 600
+    params["bucketSeconds"] = min(86400, max(bucket_floor, int(fidelity) * 60))
+    params["limit"] = min(MAX_LIMIT, max(max_points, POLYMARKET_PAGE_LIMIT))
+
     rows: list[dict[str, Any]] = []
-    if isinstance(history, list):
-        for point in history:
+    cursor = ""
+    for _ in range(POLYMARKET_MAX_PAGES):
+        page = dict(params)
+        if cursor:
+            page["cursor"] = cursor
+        payload = _data_get("/v2/prices-history", params=page, timeout=timeout, retries=retries)
+        if not isinstance(payload, dict):
+            break
+        data = payload.get("data")
+        if not isinstance(data, list):
+            break
+        for point in data:
             if not isinstance(point, dict):
                 continue
-            stamp = _to_datetime(point.get("t"))
-            price = _price_to_prob(point.get("p"))
+            stamp = _to_datetime(point.get("timestamp") or point.get("t"))
+            price = _price_to_prob(
+                point.get("price") if point.get("price") is not None else point.get("p")
+            )
             if stamp is None or price is None:
                 continue
-            row: dict[str, Any] = {"timestamp": stamp, "price": price}
-            volume = _num(point.get("v"))
-            if volume is not None:
-                row["volume"] = volume
-            rows.append(row)
+            rows.append({"timestamp": stamp, "price": price})
+        pagination = payload.get("pagination")
+        if not isinstance(pagination, dict):
+            break
+        cursor = str(pagination.get("next_cursor") or "")
+        if not cursor or not pagination.get("has_more"):
+            break
+
     if not rows:
         raise MarketError(
-            f"Polymarket CLOB returned no price history for {market.title!r} "
-            f"(token {market.token_id}). The market may be brand new, closed, "
-            "or the token id may be wrong."
+            f"Polymarket data-api returned no price history for {market.title!r} "
+            f"(token {market.token_id}); the response contained an empty data "
+            "array. The market may be brand new, closed, or the token id may be "
+            "wrong."
         )
     frame = pd.DataFrame(rows).set_index("timestamp").sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
-    return frame.tail(max(1, min(limit, MAX_LIMIT)))
+    if requested_start is not None:
+        frame = frame[frame.index >= requested_start]
+    frame = frame[frame.index <= end_dt]
+    if frame.empty:
+        raise MarketError(
+            f"Polymarket data-api returned price history for {market.title!r} "
+            f"(token {market.token_id}), but no points fall between "
+            f"{_iso(start_dt)} and {_iso(end_dt)}."
+        )
+    return frame.tail(max_points)
 
 
 # ---------------------------------------------------------------------------
@@ -1316,7 +1744,7 @@ def resolve(
         raise MarketError(
             "not a Kalshi or Polymarket URL; expected hosts such as kalshi.com, "
             "api.elections.kalshi.com, polymarket.com, gamma-api.polymarket.com "
-            "or clob.polymarket.com"
+            "or data-api.polymarket.com"
         )
     if ref.kind == "short":
         expanded = detect(_follow_redirect(ref.url, timeout=timeout, retries=retries))
@@ -1358,7 +1786,10 @@ def fetch(
     limit = max(1, min(int(limit), MAX_LIMIT))
     market = resolve(source, outcome=outcome, timeout=timeout, retries=retries)
     if market.provider == "kalshi":
-        frame = _fetch_kalshi(
+        fetcher = (
+            _fetch_kalshi_perps if market.meta.get("market_type") == "perpetual" else _fetch_kalshi
+        )
+        frame = fetcher(
             market,
             limit=limit,
             start=start,
@@ -1370,8 +1801,8 @@ def fetch(
     else:
         if series in {"volume", "open_interest"}:
             raise MarketError(
-                "Polymarket's public CLOB price history has no per-point volume or "
-                "open interest. Forecast the YES price, or use a Kalshi market for "
+                "Polymarket's public data-api price history has no per-point volume "
+                "or open interest. Forecast the YES price, or use a Kalshi market for "
                 "volume/open-interest series."
             )
         frame = _fetch_polymarket(
@@ -1404,7 +1835,8 @@ __all__ = [
     "DEFAULT_RETRIES",
     "DEFAULT_TIMEOUT",
     "KALSHI_API_BASE",
-    "POLYMARKET_CLOB_BASE",
+    "KALSHI_MARGIN_API_BASE",
+    "POLYMARKET_DATA_BASE",
     "POLYMARKET_GAMMA_BASE",
     "RATE_LIMIT_NOTE",
     "Market",

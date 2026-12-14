@@ -33,6 +33,8 @@ class _AdapterEngine(BaseEngine):
     supports_finetune = False
     implemented = True
     catalog_id: str | None = None
+    family_id: str | None = None
+    requires: str = "hf"
 
     def __init__(self, **params: Any) -> None:
         params.setdefault("horizon", 24)
@@ -91,48 +93,116 @@ class HFEngine(_AdapterEngine):
 
         errors: list[str] = []
         lower = hf_id.lower()
-        if "chronos" in lower:
-            try:  # pragma: no cover - optional dependency
+        if "chronos-3" in lower:
+            try:
+                from chronos import Chronos3Pipeline
+
+                device = str(self.params.get("device", "cpu"))
+                kwargs = {}
+                if device != "cpu":
+                    kwargs["device_map"] = device
+                pipeline_obj = Chronos3Pipeline.from_pretrained(hf_id, **kwargs)
+                self._backend = ("chronos", pipeline_obj)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"chronos-3: {exc}")
+        if "chronos-bolt" in lower:
+            try:
+                from chronos import ChronosBoltPipeline
+
+                kwargs = {}
+                if str(self.params.get("device", "cpu")) != "cpu":
+                    kwargs["device_map"] = self.params["device"]
+                pipeline_obj = ChronosBoltPipeline.from_pretrained(hf_id, **kwargs)
+                self._backend = ("chronos", pipeline_obj)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"chronos-bolt: {exc}")
+        if "chronos-2" in lower:
+            try:
+                from chronos import Chronos2Pipeline
+
+                kwargs = {}
+                if str(self.params.get("device", "cpu")) != "cpu":
+                    kwargs["device_map"] = self.params["device"]
+                pipeline_obj = Chronos2Pipeline.from_pretrained(hf_id, **kwargs)
+                self._backend = ("chronos", pipeline_obj)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"chronos-2: {exc}")
+        if "chronos-t5" in lower or ("amazon/chronos" in lower and "bolt" not in lower):
+            try:
                 from chronos import ChronosPipeline
 
-                self._backend = (
-                    "chronos",
-                    ChronosPipeline.from_pretrained(
-                        hf_id, device_map=self.params.get("device", "cpu")
-                    ),
-                )
+                kwargs = {}
+                if str(self.params.get("device", "cpu")) != "cpu":
+                    kwargs["device_map"] = self.params["device"]
+                pipeline_obj = ChronosPipeline.from_pretrained(hf_id, **kwargs)
+                self._backend = ("chronos", pipeline_obj)
                 return self._backend
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"chronos: {exc}")
+            except Exception as exc:
+                errors.append(f"chronos-t5: {exc}")
         if "timesfm" in lower:
-            try:  # pragma: no cover - optional dependency
+            try:
                 import timesfm
 
-                model = timesfm.TimesFm(
-                    hparams=timesfm.TimesFmHparams(
-                        backend="cpu",
-                        per_core_batch_size=1,
-                        horizon_len=int(self.params["horizon"]),
-                    ),
-                    checkpoint=timesfm.TimesFmCheckpoint(huggingface_repo_id=hf_id),
-                )
-                self._backend = ("timesfm", model)
-                return self._backend
-            except Exception as exc:  # noqa: BLE001
+                if hasattr(timesfm, "TimesFM_2p5_200M_torch") and (
+                    "2.5" in lower or "2p5" in lower
+                ):
+                    model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(hf_id)
+                    model.compile(
+                        timesfm.ForecastConfig(
+                            max_context=512, max_horizon=max(128, int(self.params["horizon"]))
+                        )
+                    )
+                    self._backend = ("timesfm25", model)
+                    return self._backend
+                if hasattr(timesfm, "TimesFM3Forecaster"):
+                    model = timesfm.TimesFM3Forecaster.from_pretrained(hf_id)
+                    self._backend = ("timesfm3", model)
+                    return self._backend
+            except Exception as exc:
                 errors.append(f"timesfm: {exc}")
-        try:  # pragma: no cover - optional dependency
-            from transformers import pipeline
+        if "timestral" in lower:
+            try:
+                from timestral import TimestralForecaster
 
-            pipe = pipeline(
-                "time-series-forecasting",
-                model=hf_id,
+                model = TimestralForecaster.from_pretrained(hf_id, device="cpu")
+                self._backend = ("timestral", model)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"timestral: {exc}")
+        if "toto" in lower:
+            try:
+                from toto2 import Toto2Model
+
+                model = Toto2Model.from_pretrained(hf_id)
+                model.eval()
+                self._backend = ("toto", model)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"toto: {exc}")
+        if "tirex" in lower:
+            try:
+                from tirex2 import load_model
+
+                model = load_model(hf_id, device="cpu")
+                self._backend = ("tirex", model)
+                return self._backend
+            except Exception as exc:
+                errors.append(f"tirex: {exc}")
+        try:
+            from transformers import AutoModelForCausalLM
+
+            model = AutoModelForCausalLM.from_pretrained(
+                hf_id,
                 trust_remote_code=True,
-                device=-1 if str(self.params.get("device", "cpu")) == "cpu" else 0,
+                local_files_only=False,
             )
-            self._backend = ("hf", pipe)
+            self._backend = ("sundial", model)
             return self._backend
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"transformers: {exc}")
+        except Exception as exc:
+            errors.append(f"sundial/transformers: {exc}")
         raise OptionalBackendError(
             f"{self.name}: could not load {hf_id}. Tried chronos/timesfm/transformers.\n"
             + "\n".join(f"  - {e}" for e in errors)
@@ -156,22 +226,124 @@ class HFEngine(_AdapterEngine):
     def _samples(self, horizon: int) -> np.ndarray | None:
         kind, backend = self._load_pipeline()
         context = np.asarray(self.context_, float)
-        if kind == "chronos":  # pragma: no cover - optional dependency
+        if kind == "chronos":
+            import torch
+
+            if "3" in str(self.hf_id).lower() or "chronos-2" in str(self.hf_id).lower():
+                tensor = torch.tensor(context, dtype=torch.float32).reshape(1, 1, -1)
+            else:
+                tensor = torch.tensor(context, dtype=torch.float32).reshape(1, -1)
+            if "bolt" in str(self.hf_id).lower() or "chronos-t5" in str(self.hf_id).lower():
+                forecast = backend.predict(tensor, prediction_length=horizon)
+            else:
+                forecast = backend.predict(
+                    tensor,
+                    prediction_length=horizon,
+                )
+            arr = (
+                forecast.detach().cpu().numpy()
+                if hasattr(forecast, "detach")
+                else np.asarray(forecast, float)
+            )
+            arr = np.asarray(arr, float)
+            arr = arr.reshape(-1, horizon)
+            return arr
+        if kind == "timesfm25":
+            point, quantiles = backend.forecast(horizon, [context])
+            point = np.asarray(point, float).reshape(-1, horizon)
+            quantiles = np.asarray(quantiles, float)
+            if quantiles.size:
+                quantiles = quantiles.reshape(
+                    -1, horizon, quantiles.size // max(1, point.shape[0] * horizon)
+                )
+                quantiles = quantiles[0]
+                if quantiles.shape[0] == horizon:
+                    rows = quantiles.T
+                    if rows.shape[1] == horizon:
+                        return np.vstack([point, rows])
+            return point
+        if kind == "timesfm3":
+            out = backend.predict(context, horizon=horizon, return_quantiles=True)
+            if out.quantiles is not None:
+                quantiles = np.asarray(out.quantiles, float)
+                if quantiles.ndim == 2:
+                    quantiles = quantiles.reshape(horizon, -1)
+                    rows = np.vstack([np.asarray(out.forecast, float).reshape(1, -1), quantiles.T])
+                    if rows.shape[1] == horizon:
+                        return rows
+                elif quantiles.ndim == 3:
+                    quantiles = quantiles.reshape(-1, horizon, quantiles.shape[-1])
+                    quantiles = quantiles[0].T
+                    if quantiles.shape[1] == horizon:
+                        return np.vstack(
+                            [np.asarray(out.forecast, float).reshape(1, -1), quantiles]
+                        )
+            return np.asarray(out.forecast, float).reshape(1, -1)
+        if kind == "timestral":
+            out = backend.forecast(context, prediction_length=horizon)
+            median = np.asarray(out.median, float).reshape(-1)
+            quantiles = np.asarray(getattr(out, "quantiles", []), float)
+            if quantiles.size:
+                quantiles = np.asarray(quantiles, float)
+                if quantiles.ndim == 3:
+                    quantiles = quantiles.reshape(quantiles.shape[0], horizon, -1)
+                    quantiles = quantiles[0]
+                elif quantiles.ndim == 2:
+                    quantiles = quantiles.reshape(horizon, -1)
+                if quantiles.shape[0] == horizon:
+                    # Quantiles are (horizon, quantile_level); transpose to
+                    # (quantile, horizon) and retain the median row too.
+                    rows = np.asarray(quantiles).T
+                    if rows.shape[1] == horizon:
+                        return np.vstack([median.reshape(1, -1), rows])
+            return median.reshape(1, -1)
+        if kind == "toto":
+            import torch
+
+            target = torch.tensor(context, dtype=torch.float32).reshape(1, 1, -1)
+            patch = 32
+            pad = (-target.shape[-1]) % patch
+            if pad:
+                target = torch.nn.functional.pad(target, (pad, 0))
+            mask = torch.ones_like(target, dtype=torch.bool)
+            ids = torch.zeros(1, 1, dtype=torch.long)
+            quantiles = backend.forecast(
+                {"target": target, "target_mask": mask, "series_ids": ids},
+                horizon=horizon,
+                decode_block_size=768,
+                has_missing_values=False,
+            )
+            arr = quantiles.detach().cpu().numpy()
+            arr = np.asarray(arr, float)
+            if arr.ndim == 4:
+                arr = arr[:, 0, 0, :]
+            elif arr.ndim == 3:
+                arr = arr[:, 0, :]
+            return arr.reshape(-1, horizon)
+        if kind == "tirex":
+            import torch
+            from tirex2 import TimeseriesType
+
+            target = torch.tensor(context, dtype=torch.float32).reshape(1, -1)
+            ts = TimeseriesType(target=target, past_covariates=None, future_covariates=None)
+            arr = backend.forecast([ts], prediction_length=horizon, output_type="numpy")
+            arr = np.asarray(arr, float)
+            arr = arr.reshape(-1, horizon)
+            return arr
+        if kind == "sundial":
             import torch
 
             tensor = torch.tensor(context, dtype=torch.float32).reshape(1, -1)
-            forecast = backend.predict(
-                tensor,
-                prediction_length=horizon,
-                num_samples=int(self.params.get("num_samples") or 20),
-            )
-            arr = forecast.detach().cpu().numpy()
+            with torch.no_grad():
+                out = backend.generate(
+                    inputs=tensor,
+                    max_new_tokens=horizon,
+                    num_samples=int(self.params.get("num_samples") or 20),
+                )
+            arr = out.detach().cpu().numpy() if hasattr(out, "detach") else np.asarray(out, float)
             arr = np.asarray(arr, float)
             return arr.reshape(-1, horizon)
-        if kind == "timesfm":  # pragma: no cover - optional dependency
-            point, _ = backend.forecast([context], freq=[0])
-            return np.asarray(point, float).reshape(-1, horizon)
-        if kind == "hf":  # pragma: no cover - optional dependency
+        if kind == "hf":
             out = backend(context.tolist(), prediction_length=horizon)
             if isinstance(out, list) and out:
                 first = out[0]

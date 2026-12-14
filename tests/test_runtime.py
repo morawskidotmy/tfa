@@ -8,7 +8,6 @@ import pytest
 
 from tfa.data import DataError
 from tfa.models import UnknownModelError
-from tfa.models.adapters import OptionalBackendError
 from tfa.runtime import Runtime
 from tfa.store import ModelNotFound
 
@@ -65,6 +64,26 @@ def test_forecast_multiple_targets(runtime: Runtime, tmp_path: Path):
     assert result["targets"] == ["sales", "orders"]
     assert len(result["results"]) == 2
     assert all(len(item["values"]) == 3 for item in result["results"])
+
+
+def test_stale_manifest_target_falls_back_to_data_columns(
+    runtime: Runtime, csv_path: Path, tmp_path: Path
+):
+    runtime.train("theta", csv_path, target="sales", horizon=3)
+    market = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=40, freq="h"),
+            "price": np.linspace(0.2, 0.8, 40),
+        }
+    )
+    path = tmp_path / "market.csv"
+    market.to_csv(path, index=False)
+    result = runtime.forecast("theta", path, horizon=3, evaluate_=False)
+    assert result["target"] == "price"
+    assert len(result["values"]) == 3
+
+    with pytest.raises(DataError):
+        runtime.forecast("theta", path, target="passengers", horizon=3)
 
 
 def test_forecast_from_values_payload(runtime: Runtime):
@@ -238,8 +257,10 @@ def test_unknown_model_suggestions(runtime: Runtime):
 
 
 def test_forecast_adapter_backend_error(runtime: Runtime, csv_path: Path):
-    with pytest.raises(OptionalBackendError, match="tfa\\[hf\\]"):
-        runtime.forecast("chronos-2", csv_path, horizon=3)
+    result = runtime.forecast("chronos-2", csv_path, horizon=3)
+    assert result["backend"] == "hf"
+    assert len(result["values"]) == 3
+    assert all(np.isfinite(value) for value in result["values"])
 
 
 def test_resolve_without_auto_pull(runtime: Runtime):

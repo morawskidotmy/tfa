@@ -344,6 +344,7 @@ class Runtime:
     def _targets(
         self, series: SeriesData, target: str | None, manifest: Json | None = None
     ) -> list[str]:
+        explicit = bool(target)
         requested = target or (manifest or {}).get("target")
         if requested in (None, ""):
             return [series.targets[0]]
@@ -352,9 +353,15 @@ class Runtime:
         names = _split_targets(str(requested))
         missing = [name for name in names if name not in series.frame.columns]
         if missing:
-            raise DataError(
-                f"target(s) {missing} not found; available: {list(series.frame.columns)}"
-            )
+            if explicit:
+                raise DataError(
+                    f"target(s) {missing} not found; available: {list(series.frame.columns)}"
+                )
+            # The saved model may remember a target from another dataset. Only
+            # fall back when the caller did not ask for a specific column.
+            names = [name for name in names if name in series.frame.columns]
+            if not names:
+                return [series.targets[0]]
         return names
 
     def _history(self, series: SeriesData, target: str, limit: int = 64) -> Json:
@@ -428,6 +435,13 @@ class Runtime:
                     f"{ref} has no stored weights; run `tfa train {ref}` or omit --no-fit"
                 )
             forecast = engine.predict(horizon)
+            market_meta = series.meta.get("market") if isinstance(series.meta, dict) else None
+            if market_meta and column == "price":
+                forecast.mean = np.clip(forecast.mean, 0.0, 1.0)
+                for attr in ("lower80", "upper80", "lower95", "upper95"):
+                    array = getattr(forecast, attr, None)
+                    if array is not None:
+                        setattr(forecast, attr, np.clip(array, 0.0, 1.0))
             future = series.future_index(horizon)
             records = []
             for i in range(horizon):
@@ -468,6 +482,8 @@ class Runtime:
                 "warnings": series.warnings,
                 "trained_at": man.get("trained_at"),
             }
+            if market_meta:
+                result["market"] = market_meta
             if include_history:
                 result["history"] = self._history(series, column)
             if save and len(targets) == 1:

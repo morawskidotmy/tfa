@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import re
 from typing import Any
 
 import numpy as np
@@ -12,6 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 SPARK = "▁▂▃▄▅▆▇█"
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def human_number(value: Any) -> str:
@@ -45,6 +49,71 @@ def sparkline(values: Any, width: int = 64, levels: str = SPARK) -> str:
         return levels[len(levels) // 2] * arr.size
     scaled = (arr - low) / (high - low) * (len(levels) - 1)
     return "".join(levels[int(round(value))] for value in scaled)
+
+
+def termgraph_bars(
+    values: Any,
+    labels: list[str] | None = None,
+    *,
+    width: int = 42,
+    fmt: str = "{:.2f}",
+) -> str:
+    """Render horizontal bars with the ``termgraph`` library.
+
+    Returns an empty string when termgraph cannot draw the values (negative or
+    constant data); callers then fall back to the unicode sparkline.
+    """
+    arr = np.asarray(values, dtype=float).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0 or np.any(arr < 0) or float(np.max(arr) - np.min(arr)) < 1e-12:
+        return ""
+    try:
+        from termgraph.termgraph import Args, BarChart, Data
+    except ImportError:  # pragma: no cover - dependency is declared
+        return ""
+    if labels is None or len(labels) != arr.size:
+        labels = [str(i + 1) for i in range(arr.size)]
+    labels = [str(label)[:10] for label in labels]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as buffer:
+            BarChart(
+                Data([[float(value)] for value in arr], labels),
+                Args(
+                    width=max(10, int(width)),
+                    format=fmt,
+                    no_labels=False,
+                    no_values=False,
+                ),
+            ).draw()
+    except (ValueError, TypeError, ZeroDivisionError):
+        return ""
+    return _ANSI.sub("", buffer.getvalue()).strip("\n")
+
+
+def _short_timestamp(value: Any) -> str:
+    text = str(value)
+    try:
+        import pandas as pd
+
+        stamp = pd.Timestamp(text)
+    except (ValueError, TypeError):
+        return text[:10]
+    if stamp.hour or stamp.minute or stamp.second:
+        return stamp.strftime("%d %H:%M")
+    return stamp.strftime("%b %d")
+
+
+def termgraph_forecast(records: list[dict[str, Any]], *, width: int = 42, limit: int = 0) -> str:
+    if not records:
+        return ""
+    rows = records[:limit] if limit else records
+    labels = [_short_timestamp(record.get("timestamp", "")) for record in rows]
+    values = [record.get("value") for record in rows]
+    finite = [float(value) for value in values if value is not None and np.isfinite(float(value))]
+    fmt = "{:.2f}"
+    if finite and min(finite) >= 0 and max(finite) <= 1:
+        fmt = "{:.2%}" if max(finite) < 0.2 else "{:.1%}"
+    return termgraph_bars(values, labels, width=width, fmt=fmt)
 
 
 def spark_panel(history: Any, forecast: Any, width: int = 56) -> Text:
@@ -137,7 +206,13 @@ def metrics_line(metrics: dict[str, Any] | None) -> Text:
     return text
 
 
-def print_forecast(console: Console, result: dict[str, Any], *, chart: bool = True) -> None:
+def print_forecast(
+    console: Console,
+    result: dict[str, Any],
+    *,
+    chart: str = "both",
+    chart_width: int = 42,
+) -> None:
     results = result.get("results") if "results" in result else [result]
     for item in results:
         header = Text()
@@ -150,8 +225,29 @@ def print_forecast(console: Console, result: dict[str, Any], *, chart: bool = Tr
         header.append(f"  {data.get('rows', '?')} points · {data.get('span', '')}", style="dim")
         table = forecast_table(item)
         blocks = [header, table]
-        if chart and item.get("history"):
+        market = item.get("market") or {}
+        if market.get("title"):
+            blocks.append(
+                Text(
+                    f"market: {market['title']}"
+                    + (f" ({market['status']})" if market.get("status") else ""),
+                    style="dim",
+                )
+            )
+        resolved = str(market.get("status") or "").lower() in {"closed", "resolved", "settled"}
+        resolved = resolved or any(
+            "effectively resolved" in warning for warning in item.get("warnings") or []
+        )
+        if chart in {"spark", "both"} and item.get("history") and not resolved:
             blocks.append(spark_panel(item["history"].get("values"), item.get("values"), width=56))
+        if chart in {"bars", "both"} and not resolved:
+            bars = termgraph_forecast(item.get("forecast") or [], width=chart_width)
+            if bars:
+                blocks.append(Text(bars))
+            else:
+                blocks.append(Text("chart unavailable for these values", style="dim"))
+        elif chart in {"bars", "both"} and resolved:
+            blocks.append(Text("chart omitted: market is closed/resolved", style="yellow"))
         blocks.append(metrics_line(item.get("metrics")))
         warnings = item.get("warnings") or []
         for warning in warnings:
@@ -194,11 +290,12 @@ def live_event(console: Console, event: dict[str, Any], *, verbose: bool = False
         text.append("» ", style="cyan")
         text.append(prefix, style="bold")
         text.append(
-            f"  {event.get('target')} +{event.get('horizon')}  gen {event.get('generation')}",
+            f"  {event.get('model')} · {event.get('target')} +{event.get('horizon')}"
+            f"  gen {event.get('generation')}",
             style="dim",
         )
-        if reason != "initial" and not event.get("absorbed", True):
-            text.append("  (weights updating in background)", style="yellow")
+        if reason != "initial" and event.get("training"):
+            text.append("  (old weights forecasting, replacement training)", style="yellow")
         console.print(text)
         records = event.get("forecast") or []
         if reason == "initial" or verbose:

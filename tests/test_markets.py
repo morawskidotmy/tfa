@@ -23,6 +23,8 @@ KALSHI_MARKET_URL = (
 KALSHI_EVENT_URL = "https://kalshi.com/events/kxhighny-24dec31"
 KALSHI_SERIES_URL = "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc"
 KALSHI_API_URL = "https://api.elections.kalshi.com/trade-api/v2/markets/KXHIGHNY-24DEC31-T71"
+KALSHI_PERP_URL = "https://kalshi.com/perps/kxgoldperp"
+KALSHI_PERP_API_URL = "https://external-api.kalshi.com/trade-api/v2/margin/markets/KXGOLDPERP"
 POLY_EVENT_URL = "https://polymarket.com/event/will-it-rain"
 POLY_MARKET_URL = "https://polymarket.com/market/will-it-rain"
 
@@ -30,11 +32,13 @@ KALSHI_MARKET = {
     "ticker": "KXHIGHNY-24DEC31-T71",
     "event_ticker": "KXHIGHNY-24DEC31",
     "title": "Will NYC be above 71?",
-    "status": "open",
+    "status": "active",
     "open_time": "2024-12-01T00:00:00Z",
     "close_time": "2025-01-01T00:00:00Z",
-    "volume": 1234,
-    "open_interest": 456,
+    "volume_fp": "1234.00",
+    "open_interest_fp": "456.00",
+    "yes_bid_dollars": "0.5900",
+    "yes_ask_dollars": "0.6100",
 }
 
 KALSHI_EVENT = {
@@ -47,14 +51,12 @@ KALSHI_EVENT = {
         {
             "ticker": "KXHIGHNY-24DEC31-T71",
             "event_ticker": "KXHIGHNY-24DEC31",
-            "series_ticker": "KXHIGHNY",
-            "volume": 100,
+            "volume_fp": "100.00",
         },
         {
             "ticker": "KXHIGHNY-24DEC31-T72",
             "event_ticker": "KXHIGHNY-24DEC31",
-            "series_ticker": "KXHIGHNY",
-            "volume": 2000,
+            "volume_fp": "2000.00",
         },
     ],
 }
@@ -63,29 +65,122 @@ KALSHI_CANDLES = {
     "candlesticks": [
         {
             "end_period_ts": 1733086400,
-            "price": {"close": 60, "mean": 59},
-            "volume": 20,
-            "open_interest": 120,
-            "yes_bid": {"close": 59},
-            "yes_ask": {"close": 61},
+            "price": {
+                "close_dollars": "0.6000",
+                "mean_dollars": "0.5900",
+            },
+            "volume_fp": "20.00",
+            "open_interest_fp": "120.00",
+            "yes_bid": {"close_dollars": "0.5900"},
+            "yes_ask": {"close_dollars": "0.6100"},
         },
         {
             "end_period_ts": 1733000000,
-            "price": {"close": 55, "mean": 54},
-            "volume": 10,
-            "open_interest": 100,
-            "yes_bid": {"close": 54},
-            "yes_ask": {"close": 56},
+            "price": {
+                "close_dollars": "0.5500",
+                "mean_dollars": "0.5400",
+            },
+            "volume_fp": "10.00",
+            "open_interest_fp": "100.00",
+            "yes_bid": {"close_dollars": "0.5400"},
+            "yes_ask": {"close_dollars": "0.5600"},
         },
     ]
 }
 
-KALSHI_HISTORY = {
-    "history": [
-        {"created_ts": 1733000000, "yes_price": 40, "count": 5},
-        {"created_ts": 1733000000, "yes_price": 42, "count": 7},
-        {"created_ts": 1733086400, "yes_price": 45, "count": 3},
+KALSHI_TRADES = {
+    "trades": [
+        {
+            "created_time": "2024-12-01T00:00:00Z",
+            "yes_price_dollars": "0.4000",
+            "count_fp": "5.00",
+        },
+        {
+            "created_time": "2024-12-01T00:00:00Z",
+            "yes_price_dollars": "0.4200",
+            "count_fp": "7.00",
+        },
+        {
+            "created_time": "2024-12-02T00:00:00Z",
+            "yes_price_dollars": "0.4500",
+            "count_fp": "3.00",
+        },
     ]
+}
+
+# Perps ("margin" API) fixtures. Prices are dollars per contract, not
+# probabilities, so they stay well above 1.0.
+KALSHI_PERP_MARKET = {
+    "ticker": "KXGOLDPERP",
+    "title": "Gold",
+    "status": "active",
+    "asset_class": "Metals",
+    "underlying_ticker": "Metal.Index.1OZGOLD/USD",
+    "contract_size": "0.001000",
+    "underlying_multiplier": "1.000000",
+    "price": "3.6626",
+    "bid": "3.6634",
+    "ask": "3.6644",
+    "volume": "1223052494.00",
+    "volume_24h": "24645809.00",
+    "open_interest": "3147913.00",
+    "settlement_mark_price": {"price": "3.6633", "ts_ms": 1797288366389},
+}
+
+KALSHI_PERP_CANDLES = {
+    "ticker": "KXGOLDPERP",
+    "candlesticks": [
+        {
+            "end_period_ts": 1796706000,
+            "price": {
+                "open": "3.7684",
+                "high": "3.7997",
+                "low": "3.7488",
+                "close": "3.7778",
+                "mean": "3.7752",
+                "previous": "3.7688",
+            },
+            "bid": {"open": "3.7684", "high": "3.7995", "low": "3.7484", "close": "3.7773"},
+            "ask": {"open": "3.7687", "high": "3.7999", "low": "3.7489", "close": "3.7778"},
+            "volume": "18892604.00",
+            "open_interest": "3362551.00",
+        },
+        {
+            "end_period_ts": 1797224400,
+            "price": {
+                "open": "3.7328",
+                "high": "3.7497",
+                "low": "3.7005",
+                "close": "3.7018",
+                "mean": "3.7271",
+                "previous": "3.7329",
+            },
+            "bid": {"open": "3.7324", "high": "3.7493", "low": "3.7005", "close": "3.7012"},
+            "ask": {"open": "3.7328", "high": "3.7498", "low": "3.7009", "close": "3.7017"},
+            "volume": "8454331.00",
+            "open_interest": "3289398.00",
+        },
+    ],
+}
+
+KALSHI_PERP_TRADES = {
+    "cursor": "",
+    "trades": [
+        {
+            "created_time": "2026-12-14T22:46:09.747144Z",
+            "price": "3.6634",
+            "count": "16.00",
+            "ticker": "KXGOLDPERP",
+            "taker_side": "ask",
+        },
+        {
+            "created_time": "2026-12-14T22:46:20.748083Z",
+            "price": "3.6700",
+            "count": "4.00",
+            "ticker": "KXGOLDPERP",
+            "taker_side": "bid",
+        },
+    ],
 }
 
 POLY_MARKET = {
@@ -113,10 +208,11 @@ POLY_EVENT = {
 }
 
 POLY_PRICES = {
-    "history": [
-        {"t": 1733086400, "p": 0.45},
-        {"t": 1733000000, "p": 0.40},
-    ]
+    "data": [
+        {"timestamp": 1733000000, "price": 0.40, "resolution_seconds": 3600},
+        {"timestamp": 1733086400, "price": 0.45, "resolution_seconds": 3600},
+    ],
+    "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
 }
 
 
@@ -141,19 +237,40 @@ def install_http(monkeypatch, handler) -> HTTPRecorder:
 
 def kalshi_handler(url: str, params: dict):
     path = urllib.parse.urlparse(url).path
+    if path.startswith("/trade-api/v2/margin/"):
+        if path.endswith("/candlesticks"):
+            return KALSHI_PERP_CANDLES
+        if path.endswith("/trades"):
+            return KALSHI_PERP_TRADES
+        if path.endswith("/markets"):
+            tickers = str(params.get("tickers") or "").upper()
+            if tickers and "KXGOLDPERP" not in tickers:
+                return {"markets": []}
+            return {"markets": [KALSHI_PERP_MARKET]}
+        if "/margin/markets/" in path:
+            ticker = path.rsplit("/", 1)[-1].upper()
+            if ticker == "KXGOLDPERP":
+                return {"market": dict(KALSHI_PERP_MARKET, ticker=ticker)}
+            raise markets.MarketNotFoundError(f"no margin market {ticker}")
     if path.endswith("/candlesticks"):
         return KALSHI_CANDLES
-    if path.endswith("/history"):
-        return KALSHI_HISTORY
+    if path.endswith("/markets/trades"):
+        return KALSHI_TRADES
     if "/trade-api/v2/markets/" in path:
         ticker = path.rsplit("/", 1)[-1].upper()
         market = dict(KALSHI_MARKET, ticker=ticker)
         return {"market": market}
     if "/trade-api/v2/events/" in path:
+        event_ticker = path.rsplit("/", 1)[-1].upper()
+        if event_ticker == "KXGOLDPERP":
+            # /events/<perps-ticker> redirects to /markets/<ticker> on the site.
+            raise markets.MarketNotFoundError(f"no event {event_ticker}")
         return KALSHI_EVENT
     if path.endswith("/markets"):
         series = params.get("series_ticker")
         if series:
+            if str(series).upper() == "KXGOLDPERP":
+                return {"markets": []}
             cursor = params.get("cursor")
             if not cursor:
                 return {"markets": [KALSHI_EVENT["markets"][0]], "cursor": "page-2"}
@@ -169,7 +286,7 @@ def polymarket_handler(url: str, params: dict):
         return [POLY_EVENT]
     if host == "gamma-api.polymarket.com" and path.endswith("/markets"):
         return [POLY_MARKET]
-    if host == "clob.polymarket.com" and path.endswith("/prices-history"):
+    if host == "data-api.polymarket.com" and path.endswith("/v2/prices-history"):
         return POLY_PRICES
     raise AssertionError(f"unexpected URL {url}")
 
@@ -206,6 +323,71 @@ def polymarket_handler(url: str, params: dict):
             "market",
             "KXHIGHNY-24DEC31-T71",
         ),
+        (KALSHI_PERP_URL, "kalshi", "perps", "market", "kxgoldperp"),
+        (
+            "https://kalshi.com/perps/KXGOLDPERP/",
+            "kalshi",
+            "perps",
+            "market",
+            "KXGOLDPERP",
+        ),
+        (
+            "https://kalshi.com/perps/kxgoldperp?utm_source=share#price",
+            "kalshi",
+            "perps",
+            "market",
+            "kxgoldperp",
+        ),
+        (
+            "https://kalshi.com/perps/markets/kxgoldperp",
+            "kalshi",
+            "perps",
+            "market",
+            "kxgoldperp",
+        ),
+        (
+            "https://kalshi.com/perps/kxgoldperp/overview",
+            "kalshi",
+            "perps",
+            "market",
+            "kxgoldperp",
+        ),
+        (KALSHI_PERP_API_URL, "kalshi", "perps", "market", "KXGOLDPERP"),
+        (
+            "https://external-api.kalshi.com/trade-api/v2/margin/markets/KXGOLDPERP/candlesticks",
+            "kalshi",
+            "perps",
+            "market",
+            "KXGOLDPERP",
+        ),
+        (
+            "https://external-api.kalshi.com/trade-api/v2/margin/markets?tickers=KXGOLDPERP",
+            "kalshi",
+            "perps",
+            "market",
+            "KXGOLDPERP",
+        ),
+        (
+            "https://external-api.kalshi.com/trade-api/v2/margin/trades?ticker=KXGOLDPERP",
+            "kalshi",
+            "perps",
+            "market",
+            "KXGOLDPERP",
+        ),
+        (
+            "https://kalshi.com/markets/kxgoldperp",
+            "kalshi",
+            "series",
+            "series",
+            "kxgoldperp",
+        ),
+        (
+            "https://kalshi.com/events/kxgoldperp",
+            "kalshi",
+            "event",
+            "event",
+            "kxgoldperp",
+        ),
         (POLY_EVENT_URL, "polymarket", "event", "event", "will-it-rain"),
         (POLY_MARKET_URL, "polymarket", "market", "market", "will-it-rain"),
         (
@@ -221,6 +403,13 @@ def polymarket_handler(url: str, params: dict):
             "event",
             "event",
             "will-it-rain",
+        ),
+        (
+            "https://data-api.polymarket.com/v2/prices-history?tokenId=tok-yes",
+            "polymarket",
+            "token",
+            "token",
+            "tok-yes",
         ),
         (
             "https://clob.polymarket.com/prices-history?market=tok-yes",
@@ -329,15 +518,47 @@ def test_kalshi_history_fallback_and_aggregation(monkeypatch):
         path = urllib.parse.urlparse(url).path
         if path.endswith("/candlesticks"):
             return {"candlesticks": []}
-        if path.endswith("/history"):
-            return KALSHI_HISTORY
+        if path.endswith("/markets/trades"):
+            return KALSHI_TRADES
         return kalshi_handler(url, params)
 
-    install_http(monkeypatch, handler)
+    recorder = install_http(monkeypatch, handler)
     result = markets.fetch(KALSHI_MARKET_URL)
     frame = result.frame
     assert frame["price"].tolist() == [0.42, 0.45]
     assert frame["volume"].tolist() == [12.0, 3.0]
+    trades_calls = [call for call in recorder.calls if call[0].endswith("/markets/trades")]
+    assert trades_calls[0][1]["ticker"] == "KXHIGHNY-24DEC31-T71"
+
+
+def test_kalshi_new_schema_uses_bid_ask_and_previous_price(monkeypatch):
+    def handler(url: str, params: dict):
+        path = urllib.parse.urlparse(url).path
+        if path.endswith("/candlesticks"):
+            return {
+                "candlesticks": [
+                    {
+                        "end_period_ts": 1733086400,
+                        "price": {},
+                        "volume_fp": "1.50",
+                        "open_interest_fp": "10.00",
+                        "yes_bid": {"close_dollars": "0.3000"},
+                        "yes_ask": {"close_dollars": "0.3200"},
+                    },
+                    {
+                        "end_period_ts": 1733000000,
+                        "price": {"previous_dollars": "0.2500"},
+                        "volume_fp": "0.00",
+                        "open_interest_fp": "0.00",
+                    },
+                ]
+            }
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, handler)
+    result = markets.fetch(KALSHI_MARKET_URL)
+    assert result.frame["price"].tolist() == [0.25, 0.31]
+    assert result.frame["volume"].tolist() == [0.0, 1.5]
 
 
 def test_kalshi_series_selection_volume(monkeypatch):
@@ -352,13 +573,122 @@ def test_kalshi_empty_history_is_a_clear_error(monkeypatch):
         path = urllib.parse.urlparse(url).path
         if path.endswith("/candlesticks"):
             return {"candlesticks": []}
-        if path.endswith("/history"):
-            return {"history": []}
+        if path.endswith("/markets/trades"):
+            return {"trades": []}
         return kalshi_handler(url, params)
 
     install_http(monkeypatch, handler)
     with pytest.raises(markets.MarketError, match="no price history"):
         markets.fetch(KALSHI_MARKET_URL)
+
+
+# ---------------------------------------------------------------------------
+# Kalshi perps (perpetual futures)
+# ---------------------------------------------------------------------------
+def test_kalshi_perps_fetch_normalizes_dollar_prices(monkeypatch):
+    recorder = install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(KALSHI_PERP_URL)
+
+    frame = result.frame
+    assert isinstance(frame.index, pd.DatetimeIndex)
+    assert frame.index.tz is not None
+    assert frame.index.is_monotonic_increasing
+    assert list(frame.columns) == ["price", "volume", "open_interest", "bid", "ask"]
+    # Perps prices are USD per contract, not probabilities in [0, 1].
+    assert frame["price"].tolist() == [3.7778, 3.7018]
+    assert frame["volume"].tolist() == [18892604.0, 8454331.0]
+    assert frame["open_interest"].tolist() == [3362551.0, 3289398.0]
+    assert frame["bid"].tolist() == [3.7773, 3.7012]
+    assert frame["ask"].tolist() == [3.7778, 3.7017]
+
+    assert result.market.market_ticker == "KXGOLDPERP"
+    assert result.market.event_ticker is None
+    assert result.market.series_ticker is None
+    assert result.meta["market_type"] == "perpetual"
+    assert result.meta["price_unit"] == "USD per contract"
+    assert result.meta["asset_class"] == "Metals"
+    assert result.meta["underlying_ticker"] == "Metal.Index.1OZGOLD/USD"
+    assert result.meta["contract_size"] == 0.001
+    assert result.market.volume == 1223052494.0
+    assert result.market.open_interest == 3147913.0
+
+    candle_calls = [call for call in recorder.calls if call[0].endswith("/candlesticks")]
+    assert candle_calls
+    assert "/margin/markets/KXGOLDPERP/candlesticks" in candle_calls[0][0]
+    assert candle_calls[0][1]["period_interval"] in {1, 60, 1440}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        KALSHI_PERP_URL,
+        "https://kalshi.com/perps/KXGOLDPERP/",
+        "https://kalshi.com/perps/kxgoldperp?utm_source=share#price",
+        "https://kalshi.com/perps/markets/kxgoldperp",
+        KALSHI_PERP_API_URL,
+        ("https://external-api.kalshi.com/trade-api/v2/margin/markets/KXGOLDPERP/candlesticks"),
+        "https://external-api.kalshi.com/trade-api/v2/margin/markets?tickers=KXGOLDPERP",
+    ],
+)
+def test_kalshi_perps_url_variants_resolve(monkeypatch, url):
+    install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(url)
+    assert result.market.market_ticker == "KXGOLDPERP"
+    assert result.meta["market_type"] == "perpetual"
+    assert result.frame["price"].tolist() == [3.7778, 3.7018]
+
+
+def test_kalshi_perps_trades_fallback(monkeypatch):
+    def handler(url: str, params: dict):
+        path = urllib.parse.urlparse(url).path
+        if path.startswith("/trade-api/v2/margin/") and path.endswith("/candlesticks"):
+            return {"ticker": "KXGOLDPERP", "candlesticks": []}
+        return kalshi_handler(url, params)
+
+    recorder = install_http(monkeypatch, handler)
+    result = markets.fetch(KALSHI_PERP_URL)
+    assert result.frame["price"].tolist() == [3.6634, 3.67]
+    assert result.frame["volume"].tolist() == [16.0, 4.0]
+    trade_calls = [call for call in recorder.calls if call[0].endswith("/margin/trades")]
+    assert trade_calls
+    assert trade_calls[0][1]["ticker"] == "KXGOLDPERP"
+
+
+def test_kalshi_perps_market_page_falls_back_to_margin(monkeypatch):
+    recorder = install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch("https://kalshi.com/markets/kxgoldperp")
+    assert result.market.market_ticker == "KXGOLDPERP"
+    assert result.meta["market_type"] == "perpetual"
+    assert any(call[0].endswith("/margin/markets/KXGOLDPERP") for call in recorder.calls)
+
+
+def test_kalshi_perps_event_page_falls_back_to_margin(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch("https://kalshi.com/events/kxgoldperp")
+    assert result.market.market_ticker == "KXGOLDPERP"
+    assert result.meta["market_type"] == "perpetual"
+
+
+def test_kalshi_perps_volume_target(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(KALSHI_PERP_URL, series="volume")
+    assert result.target == "volume"
+    assert list(result.frame.columns)[0] == "volume"
+
+
+def test_kalshi_perps_empty_history_is_a_clear_error(monkeypatch):
+    def handler(url: str, params: dict):
+        path = urllib.parse.urlparse(url).path
+        if path.startswith("/trade-api/v2/margin/"):
+            if path.endswith("/candlesticks"):
+                return {"ticker": "KXGOLDPERP", "candlesticks": []}
+            if path.endswith("/trades"):
+                return {"trades": []}
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, handler)
+    with pytest.raises(markets.MarketError, match="perps market"):
+        markets.fetch(KALSHI_PERP_URL)
 
 
 # ---------------------------------------------------------------------------
@@ -375,8 +705,8 @@ def test_polymarket_event_fetch_normalizes_prices(monkeypatch):
     assert result.market.outcome == "Yes"
     assert result.meta["provider"] == "polymarket"
     assert result.meta["condition_id"] == "0xabc"
-    clob_calls = [call for call in recorder.calls if "clob" in call[0]]
-    assert clob_calls[0][1]["market"] == "tok-yes"
+    history_calls = [call for call in recorder.calls if "prices-history" in call[0]]
+    assert history_calls[0][1]["tokenId"] == "tok-yes"
 
 
 def test_polymarket_market_url_and_no_outcome(monkeypatch):
@@ -384,8 +714,8 @@ def test_polymarket_market_url_and_no_outcome(monkeypatch):
     result = markets.fetch(POLY_MARKET_URL, outcome="no")
     assert result.market.token_id == "tok-no"
     assert result.market.outcome == "No"
-    clob_calls = [call for call in recorder.calls if "clob" in call[0]]
-    assert clob_calls[0][1]["market"] == "tok-no"
+    history_calls = [call for call in recorder.calls if "prices-history" in call[0]]
+    assert history_calls[0][1]["tokenId"] == "tok-no"
 
 
 def test_polymarket_unknown_outcome_is_rejected(monkeypatch):
@@ -396,9 +726,110 @@ def test_polymarket_unknown_outcome_is_rejected(monkeypatch):
 
 def test_polymarket_direct_token_url(monkeypatch):
     install_http(monkeypatch, polymarket_handler)
-    result = markets.fetch("https://clob.polymarket.com/prices-history?market=tok-yes")
+    result = markets.fetch("https://data-api.polymarket.com/v2/prices-history?tokenId=tok-yes")
     assert result.market.token_id == "tok-yes"
     assert result.frame["price"].tolist() == [0.40, 0.45]
+
+
+def test_polymarket_retired_clob_url_is_rewritten(monkeypatch):
+    recorder = install_http(monkeypatch, polymarket_handler)
+    result = markets.fetch("https://clob.polymarket.com/prices-history?market=tok-yes")
+    assert result.market.token_id == "tok-yes"
+    history_calls = [call for call in recorder.calls if "prices-history" in call[0]]
+    assert history_calls
+    assert "data-api.polymarket.com/v2/prices-history" in history_calls[0][0]
+    assert "clob.polymarket.com" not in history_calls[0][0]
+    assert history_calls[0][1]["tokenId"] == "tok-yes"
+
+
+def test_polymarket_request_uses_epoch_range_and_bucket(monkeypatch):
+    recorder = install_http(monkeypatch, polymarket_handler)
+    markets.fetch(
+        POLY_EVENT_URL,
+        start="2024-12-01T00:00:00Z",
+        end="2024-12-02T00:00:00Z",
+        interval="1h",
+        limit=100,
+    )
+    history = [call for call in recorder.calls if "prices-history" in call[0]][0]
+    params = history[1]
+    assert params["tokenId"] == "tok-yes"
+    assert params["start"] == 1733011200
+    assert params["end"] == 1733097600
+    assert params["bucketSeconds"] == 3600
+    assert "interval" not in params
+    assert "market" not in params
+
+
+def test_polymarket_long_range_uses_interval_max(monkeypatch):
+    recorder = install_http(monkeypatch, polymarket_handler)
+    markets.fetch(
+        POLY_EVENT_URL,
+        start="2020-01-01T00:00:00Z",
+        end="2024-12-02T00:00:00Z",
+        limit=100,
+    )
+    history = [call for call in recorder.calls if "prices-history" in call[0]][0]
+    assert history[1]["interval"] == "max"
+    assert history[1]["bucketSeconds"] >= 600
+    assert "start" not in history[1] or history[1]["start"] > 0
+
+
+def test_polymarket_follows_cursor_pagination(monkeypatch):
+    seen_cursors = []
+
+    def handler(url: str, params: dict):
+        if url.endswith("/prices-history"):
+            seen_cursors.append(params.get("cursor"))
+            if not params.get("cursor"):
+                return {
+                    "data": [{"timestamp": 1733000000, "price": 0.40}],
+                    "pagination": {
+                        "limit": 500,
+                        "offset": 0,
+                        "has_more": True,
+                        "next_cursor": "next-page",
+                    },
+                }
+            return {
+                "data": [{"timestamp": 1733086400, "price": 0.45}],
+                "pagination": {
+                    "limit": 500,
+                    "offset": 1,
+                    "has_more": False,
+                    "next_cursor": None,
+                },
+            }
+        return polymarket_handler(url, params)
+
+    install_http(monkeypatch, handler)
+    result = markets.fetch(POLY_EVENT_URL)
+    assert seen_cursors == [None, "next-page"]
+    assert result.frame["price"].tolist() == [0.40, 0.45]
+
+
+def test_retired_clob_price_history_reports_migration(monkeypatch):
+    body = json.dumps(
+        {
+            "error": "CLOB price history has been retired",
+            "migration": "https://data-api.polymarket.com/v2/prices-history",
+            "docs": "https://docs.polymarket.com/market-data/prices-order-books",
+        }
+    ).encode()
+
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 410, "Gone", None, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(
+        markets.MarketError,
+        match="retired.*data-api\\.polymarket\\.com/v2/prices-history",
+    ):
+        markets._get_json(
+            "https://clob.polymarket.com/prices-history",
+            retries=0,
+            service="Polymarket CLOB",
+        )
 
 
 def test_polymarket_volume_is_not_invented(monkeypatch):
@@ -410,7 +841,7 @@ def test_polymarket_volume_is_not_invented(monkeypatch):
 def test_polymarket_empty_history_is_a_clear_error(monkeypatch):
     def handler(url: str, params: dict):
         if url.endswith("/prices-history"):
-            return {"history": []}
+            return {"data": [], "pagination": {"has_more": False}}
         return polymarket_handler(url, params)
 
     install_http(monkeypatch, handler)
@@ -487,6 +918,21 @@ def test_load_data_auto_detects_kalshi(monkeypatch):
     assert series.meta["market"]["provider"] == "kalshi"
     assert series.n == 2
     assert series.freq == "D"
+
+
+def test_load_data_auto_detects_kalshi_perps(monkeypatch):
+    """The exact URL from the original failure must load a valid mock frame."""
+    install_http(monkeypatch, kalshi_handler)
+    series = load_data("https://kalshi.com/perps/kxgoldperp")
+    assert series.targets == ["price"]
+    assert series.meta["source_type"] == "market"
+    assert series.meta["market"]["provider"] == "kalshi"
+    assert series.meta["market"]["market_type"] == "perpetual"
+    assert series.meta["market"]["market_ticker"] == "KXGOLDPERP"
+    assert series.n == 2
+    assert list(series.frame.columns) == ["price"]
+    assert series.frame["price"].notna().all()
+    assert float(series.frame["price"].min()) >= 0
 
 
 def test_load_data_market_series_option_selects_volume(monkeypatch):
