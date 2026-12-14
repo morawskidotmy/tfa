@@ -136,6 +136,15 @@ def test_inline_csv_and_stdin(monkeypatch):
     assert piped.source == "stdin"
 
 
+def test_inline_json():
+    payload = '{"values": [1, 2, 3], "timestamps": ["2024-01-01", "2024-01-02", "2024-01-03"]}'
+    series = load_data(payload)
+    assert series.n == 3
+    assert series.targets == ["value"]
+    records = '[{"timestamp": "2024-01-01", "value": 4}, {"timestamp": "2024-01-02", "value": 5}]'
+    assert load_data(records).n == 2
+
+
 def test_values_payload():
     series = load_data(
         values=[10, 11, 12, 13],

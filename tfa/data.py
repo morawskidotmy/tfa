@@ -408,6 +408,10 @@ def _read_source(
         and not any(k in source for k in ("values", "csv", "data"))
     ):
         inherited = {key: source[key] for key in MARKET_OPTION_KEYS if key in source}
+        for key in MARKET_OPTION_KEYS:
+            alias = f"market_{key}"
+            if alias in source and key not in inherited:
+                inherited[key] = source[alias]
         options = {**inherited, **(market_options or {})}
         return _read_source(source["source"], delimiter, options)
     if isinstance(source, (list, tuple, dict)):
@@ -442,13 +446,20 @@ def _read_source(
         if not suffix:
             suffix = ".csv" if "csv" in content_type else ".json"
         return _read_text(text, suffix, delimiter), source, suffix
-    if "\n" in source and ("," in source or "\t" in source):
-        suffix = (
-            ".tsv"
-            if "\t" in source.splitlines()[0] and "," not in source.splitlines()[0]
-            else ".csv"
-        )
-        return _read_text(source, suffix, delimiter), "inline", suffix
+    if "\n" in source:
+        stripped = source.lstrip()
+        if stripped.startswith(("{", "[")):
+            return _read_text(source, ".json", delimiter), "inline", ".json"
+        if "," in source or "\t" in source:
+            suffix = (
+                ".tsv"
+                if "\t" in source.splitlines()[0] and "," not in source.splitlines()[0]
+                else ".csv"
+            )
+            return _read_text(source, suffix, delimiter), "inline", suffix
+    stripped = source.lstrip()
+    if stripped.startswith(("{", "[")) and len(stripped) > 2:
+        return _read_text(source, ".json", delimiter), "inline", ".json"
 
     path = Path(source).expanduser()
     if not path.exists():

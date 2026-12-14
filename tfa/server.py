@@ -412,6 +412,10 @@ class TFAHandler(BaseHTTPRequestHandler):
             runner.run(send)
         except (BrokenPipeError, ConnectionResetError):
             runner.stop()
+        except Exception:
+            # ``run`` already emitted an error event; headers are gone, so do
+            # not attempt to send an HTTP error response here.
+            runner.stop()
         finally:
             runner.stop()
 
