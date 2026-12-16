@@ -185,3 +185,15 @@ def test_errors(csv_path: Path, capsys):
     with pytest.raises(SystemExit) as exc:
         main(["nonsense"])
     assert exc.value.code == 2
+
+
+def test_parse_candidates_accepts_counts_and_all():
+    from tfa.cli import _parse_candidates
+
+    assert _parse_candidates(None) is None
+    assert _parse_candidates("all") == "all"
+    assert _parse_candidates("0") == "all"
+    assert _parse_candidates("4") == 4
+    assert _parse_candidates(" 2 ") == 2
+    with pytest.raises(ValueError):
+        _parse_candidates("many")

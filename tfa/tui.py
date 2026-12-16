@@ -76,6 +76,7 @@ class TFAApp(App):
     DataTable { height: 1fr; }
     #chart { height: 20; padding: 0; }
     #live-chart { height: 18; padding: 0; }
+    #live-hint { height: 1; color: #8b949e; }
     #forecast-table { height: 14; }
     #live-log { height: 12; border: round #30363d; }
     #catalog-filter { margin-bottom: 1; }
@@ -133,6 +134,11 @@ class TFAApp(App):
                     with Horizontal(classes="row"):
                         yield Button("Start live", id="live-start", variant="success")
                         yield Button("Stop", id="live-stop", variant="error")
+                    yield Static(
+                        "uses the Forecast tab's model, target and horizon",
+                        id="live-hint",
+                        classes="muted",
+                    )
                     yield Static(id="live-chart")
                     yield RichLog(id="live-log", markup=True, wrap=True, highlight=True)
                 with TabPane("Catalog", id="tab-catalog"):
@@ -165,9 +171,12 @@ class TFAApp(App):
         with contextlib.suppress(Exception):
             self.query_one("#chart", Static).styles.height = chart_height
             self.query_one("#forecast-table", DataTable).styles.height = table_height
-            live_height = max(8, self.size.height - 24)
-            self.query_one("#live-chart", Static).styles.height = live_height
-            self.query_one("#live-log", RichLog).styles.height = max(6, live_height - 6)
+            live_available = max(10, self.size.height - 16)
+            live_chart_height = max(8, int(live_available * 0.6))
+            self.query_one("#live-chart", Static).styles.height = live_chart_height
+            self.query_one("#live-log", RichLog).styles.height = max(
+                5, live_available - live_chart_height
+            )
 
     # -- rendering ---------------------------------------------------------
     def _log(self, message: str | Text) -> None:

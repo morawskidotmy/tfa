@@ -217,9 +217,9 @@ class TFAHandler(BaseHTTPRequestHandler):
 
     def _data(self, body: dict[str, Any]) -> Any:
         if body.get("data") is not None:
-            return body["data"]
+            return self._market_options(body, body["data"])
         if body.get("source") is not None:
-            return body["source"]
+            return self._market_options(body, body["source"])
         if body.get("csv") is not None:
             return {"csv": body["csv"]}
         if body.get("values") is not None:
@@ -229,6 +229,23 @@ class TFAHandler(BaseHTTPRequestHandler):
                 "target": body.get("target"),
             }
         return None
+
+    @staticmethod
+    def _market_options(body: dict[str, Any], source: Any) -> Any:
+        """Fold top-level market_* request fields into the source payload."""
+        options = {
+            "series": body.get("market_series"),
+            "limit": body.get("market_limit"),
+            "start": body.get("market_start"),
+            "end": body.get("market_end"),
+            "interval": body.get("market_interval"),
+            "outcome": body.get("market_outcome"),
+            "candidates": body.get("market_candidates"),
+        }
+        options = {key: value for key, value in options.items() if value is not None}
+        if not options or not isinstance(source, str) or "://" not in source:
+            return source
+        return {"source": source, **options}
 
     def _manifest_data(self, model: str) -> Any:
         manifest, _ = self.runtime.resolve(model)
@@ -382,6 +399,13 @@ class TFAHandler(BaseHTTPRequestHandler):
             emit=body.get("emit", "change"),
             max_updates=int(body.get("max_updates") or 0),
             duration=float(body.get("duration") or 0.0),
+            market_series=body.get("market_series"),
+            market_limit=body.get("market_limit"),
+            market_start=body.get("market_start"),
+            market_end=body.get("market_end"),
+            market_interval=body.get("market_interval"),
+            market_outcome=body.get("market_outcome"),
+            market_candidates=body.get("market_candidates"),
         )
         session = self.runtime.new_session(
             model,

@@ -448,7 +448,7 @@ curl -s localhost:11435/api/forecast -d '{
 }' | jq '.values, .metrics'
 ```
 
-Requests accept `model` (or `name`) plus data as `source`, `data`, `csv` or `values`; if the model was trained with a source, it can be omitted. Useful flags include `fit`, `evaluate`, `save`, `history`, `fill`, `freq` and `time_column`. `/api/live` accepts `interval`, `retrain`, `retrain_interval`, `epochs`, `lr`, `emit`, `max_updates` and `duration`, and emits `ready`, `feedback`, `forecast`, `training`, `trained`, `error` and `stopped` events.
+Requests accept `model` (or `name`) plus data as `source`, `data`, `csv` or `values`; if the model was trained with a source, it can be omitted. Useful flags include `fit`, `evaluate`, `save`, `history`, `fill`, `freq` and `time_column`. Kalshi/Polymarket sources also accept `market_series`, `market_limit`, `market_start`, `market_end`, `market_interval`, `market_outcome` and `market_candidates`. `/api/live` accepts `interval`, `retrain`, `retrain_interval`, `epochs`, `lr`, `emit`, `max_updates` and `duration`, and emits `ready`, `feedback`, `forecast`, `training`, `trained`, `error` and `stopped` events.
 
 The Python client wraps the same API:
 

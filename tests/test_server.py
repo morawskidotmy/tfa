@@ -55,6 +55,26 @@ def test_pull_and_tags(live_server):
     assert "size" in tags[0]
 
 
+def test_market_options_are_folded_into_source(live_server):
+    from tfa.server import TFAHandler
+
+    wrapped = TFAHandler._market_options(
+        {"market_candidates": 2, "market_series": "volume"},
+        "https://kalshi.com/events/ABC",
+    )
+    assert wrapped == {
+        "source": "https://kalshi.com/events/ABC",
+        "series": "volume",
+        "candidates": 2,
+    }
+    # nothing to fold, or a non-URL source, is passed through untouched
+    assert TFAHandler._market_options({}, "sales.csv") == "sales.csv"
+    assert TFAHandler._market_options({"market_candidates": 2}, "sales.csv") == "sales.csv"
+    assert TFAHandler._market_options({}, "https://kalshi.com/events/ABC") == (
+        "https://kalshi.com/events/ABC"
+    )
+
+
 def test_forecast_from_file_and_values(live_server, csv_path: Path):
     _server, _store, url = live_server
     client = Client(url)
