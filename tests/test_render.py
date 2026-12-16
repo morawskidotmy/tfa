@@ -170,6 +170,22 @@ def test_line_chart_falls_back_to_step_axis_without_timestamps():
     assert "(step)" in chart
 
 
+def test_line_chart_handles_mixed_axes():
+    from tfa.render import line_chart
+
+    chart = line_chart(
+        {
+            "timestamps": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "values": [1.0, 2.0, 3.0],
+        },
+        [{"timestamp": "4", "value": 4.0}],
+        width=60,
+        height=10,
+    )
+    assert chart
+    assert "(step)" in chart
+
+
 def test_multi_forecast_chart_modes():
     from tfa.render import _print_multi_forecast
 

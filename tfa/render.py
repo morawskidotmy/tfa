@@ -171,6 +171,13 @@ def _plot_series(
             continue
         parsed = _plot_datetime(record.get("timestamp"))
         fut.append((parsed if parsed is not None else float(len(stamps) + offset), value))
+    axes = [stamp for stamp, _ in (*hist, *fut)]
+    numeric = any(isinstance(axis, (int, float)) for axis in axes)
+    datetimes = any(hasattr(axis, "strftime") for axis in axes)
+    if numeric and datetimes:
+        # plotille refuses mixed axes; fall back to positions for both lines.
+        hist = [(float(index), value) for index, (_, value) in enumerate(hist)]
+        fut = [(float(len(hist) + index), value) for index, (_, value) in enumerate(fut)]
     return hist, fut
 
 
