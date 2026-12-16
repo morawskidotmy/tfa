@@ -57,6 +57,7 @@ def termgraph_bars(
     *,
     width: int = 42,
     fmt: str = "{:.2f}",
+    scale: float | None = None,
 ) -> str:
     """Render horizontal bars with the ``termgraph`` library.
 
@@ -80,6 +81,7 @@ def termgraph_bars(
                 Data([[float(value)] for value in arr], labels),
                 Args(
                     width=max(10, int(width)),
+                    scale=scale,
                     format=fmt,
                     no_labels=False,
                     no_values=False,
@@ -90,7 +92,7 @@ def termgraph_bars(
     return _ANSI.sub("", buffer.getvalue()).strip("\n")
 
 
-def _short_timestamp(value: Any) -> str:
+def _short_timestamp(value: Any, *, date_only: bool = False) -> str:
     text = str(value)
     try:
         import pandas as pd
@@ -98,6 +100,8 @@ def _short_timestamp(value: Any) -> str:
         stamp = pd.Timestamp(text)
     except (ValueError, TypeError):
         return text[:10]
+    if date_only:
+        return stamp.strftime("%b %d")
     if stamp.hour or stamp.minute or stamp.second:
         return stamp.strftime("%d %H:%M")
     return stamp.strftime("%b %d")
@@ -114,6 +118,86 @@ def termgraph_forecast(records: list[dict[str, Any]], *, width: int = 42, limit:
     if finite and min(finite) >= 0 and max(finite) <= 1:
         fmt = "{:.2%}" if max(finite) < 0.2 else "{:.1%}"
     return termgraph_bars(values, labels, width=width, fmt=fmt)
+
+
+def termgraph_timeline(
+    history: dict[str, Any] | None,
+    forecast: list[dict[str, Any]] | None = None,
+    *,
+    width: int = 34,
+    history_points: int = 16,
+    title: str | None = None,
+) -> str:
+    """Render a compact, time-labelled bar timeline with the forecast appended."""
+    history = history or {}
+    timestamps = list(history.get("timestamps") or [])
+    values = np.asarray(history.get("values") or [], dtype=float).reshape(-1)
+    valid = np.isfinite(values)
+    values = values[valid]
+    timestamps = [stamp for stamp, keep in zip(timestamps, valid, strict=False) if keep]
+    if values.size == 0:
+        return ""
+
+    date_only = str(history.get("freq") or "").upper() in {
+        "D",
+        "W",
+        "MS",
+        "ME",
+        "QS",
+        "QE",
+        "YS",
+        "YE",
+    }
+    try:
+        import pandas as pd
+
+        parsed = pd.to_datetime(timestamps, utc=True, errors="coerce")
+        if len(parsed) > 1:
+            diffs = np.diff(parsed.asi8) / 1e9
+            diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
+            date_only = date_only or bool(diffs.size and float(np.median(diffs)) >= 12 * 3600)
+    except (ValueError, TypeError, AttributeError):
+        pass
+
+    if values.size > history_points:
+        edges = np.linspace(0, values.size, history_points + 1).astype(int)
+        reduced_values: list[float] = []
+        reduced_stamps: list[Any] = []
+        for i in range(history_points):
+            lo, hi = edges[i], max(edges[i] + 1, edges[i + 1])
+            reduced_values.append(float(np.mean(values[lo:hi])))
+            reduced_stamps.append(
+                timestamps[min(hi - 1, len(timestamps) - 1)] if timestamps else str(i)
+            )
+        values = np.asarray(reduced_values, dtype=float)
+        timestamps = reduced_stamps
+
+    labels = [_short_timestamp(stamp, date_only=date_only) for stamp in timestamps]
+    forecast = forecast or []
+    for i, record in enumerate(forecast):
+        try:
+            value = float(record.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value):
+            values = np.append(values, value)
+            labels.append(f"+{i + 1}")
+
+    if values.size < 2 or float(np.max(values) - np.min(values)) < 1e-9:
+        return ""
+    is_probability = np.min(values) >= 0 and np.max(values) <= 1
+    fmt = "{:.1%}" if is_probability else "{:.3g}"
+    bars = termgraph_bars(
+        values,
+        labels,
+        width=width,
+        fmt=fmt,
+        scale=0.01 if is_probability else None,
+    )
+    if not bars:
+        return ""
+    heading = f"{title} · history → forecast" if title else "history → forecast"
+    return f"{heading}\n{bars}"
 
 
 def spark_panel(history: Any, forecast: Any, width: int = 56) -> Text:
@@ -234,13 +318,23 @@ def print_forecast(
                     style="dim",
                 )
             )
+        is_multi_market = bool(market.get("multi_series"))
         resolved = str(market.get("status") or "").lower() in {"closed", "resolved", "settled"}
         resolved = resolved or any(
             "effectively resolved" in warning for warning in item.get("warnings") or []
         )
-        if chart in {"spark", "both"} and item.get("history") and not resolved:
+        if is_multi_market and item.get("history") and not resolved:
+            timeline = termgraph_timeline(
+                item["history"],
+                item.get("forecast") or [],
+                width=max(24, chart_width),
+                title=str(item.get("target") or "price"),
+            )
+            if timeline:
+                blocks.append(Text(timeline))
+        elif chart in {"spark", "both"} and item.get("history") and not resolved:
             blocks.append(spark_panel(item["history"].get("values"), item.get("values"), width=56))
-        if chart in {"bars", "both"} and not resolved:
+        if not is_multi_market and chart in {"bars", "both"} and not resolved:
             bars = termgraph_forecast(item.get("forecast") or [], width=chart_width)
             if bars:
                 blocks.append(Text(bars))

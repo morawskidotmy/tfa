@@ -290,6 +290,9 @@ def _detect_kalshi(url: str, parsed: urllib.parse.ParseResult) -> MarketRef:
                 if _is_market_ticker(candidate):
                     market = candidate
                     kind = "market"
+                elif _is_event_ticker(candidate):
+                    event = candidate
+                    kind = "event"
                 else:
                     kind = "page"
         elif head in {"events", "event"} and len(segments) >= 2:
@@ -1025,6 +1028,7 @@ def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
         "yes_sub_title": market_obj.get("yes_sub_title"),
         "no_sub_title": market_obj.get("no_sub_title"),
         "url": ref.url,
+        "source_kind": ref.kind,
     }
     if is_perp:
         meta.update(
@@ -1257,6 +1261,111 @@ def _fetch_kalshi(
             "candlesticks; try a wider --market-start or another market."
         )
     return frame.tail(max_points)
+
+
+def _candidate_label(market: dict[str, Any]) -> str:
+    strike = market.get("custom_strike")
+    if isinstance(strike, dict):
+        for key in ("Candidate", "candidate", "Name", "name"):
+            value = strike.get(key)
+            if value:
+                return str(value).strip()
+    for key in ("yes_sub_title", "subtitle", "title"):
+        value = market.get(key)
+        if value:
+            return str(value).strip()
+    ticker = str(market.get("ticker") or "candidate")
+    return ticker.rsplit("-", 1)[-1]
+
+
+def _fetch_kalshi_event_candidates(
+    event_market: Market,
+    *,
+    limit: int,
+    start: Any,
+    end: Any,
+    interval: str | int | None,
+    timeout: float,
+    retries: int,
+    count: int = 3,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    """Fetch independent YES-price histories for the most-traded event contracts."""
+    if not event_market.event_ticker:
+        raise MarketError("Kalshi event URL did not resolve to an event ticker")
+    candidates = _kalshi_markets(
+        event=event_market.event_ticker,
+        status="open",
+        timeout=timeout,
+        retries=retries,
+    )
+    candidates = [row for row in candidates if _market_active(row) and row.get("ticker")]
+    if not candidates and event_market.market_ticker and event_market.series_ticker:
+        candidates = [
+            {
+                "ticker": event_market.market_ticker,
+                "event_ticker": event_market.event_ticker,
+                "series_ticker": event_market.series_ticker,
+                "yes_sub_title": event_market.meta.get("yes_sub_title"),
+                "volume_fp": event_market.volume,
+                "open_interest_fp": event_market.open_interest,
+                "status": event_market.status or "active",
+            }
+        ]
+    candidates = sorted(candidates, key=_market_rank, reverse=True)[:count]
+    if not candidates:
+        raise MarketError(f"Kalshi event {event_market.event_ticker!r} has no active markets")
+
+    columns: dict[str, pd.Series] = {}
+    selected: list[dict[str, Any]] = []
+    for row in candidates:
+        ticker = str(row["ticker"]).strip().upper()
+        candidate = _candidate_label(row)
+        label = candidate
+        if label in columns:
+            label = f"{candidate} ({ticker.rsplit('-', 1)[-1]})"
+        child = _resolve_kalshi(
+            MarketRef(
+                provider="kalshi",
+                url=event_market.url,
+                kind="market",
+                market=ticker,
+                event=event_market.event_ticker,
+                series=event_market.series_ticker,
+            ),
+            timeout=timeout,
+            retries=retries,
+        )
+        history = _fetch_kalshi(
+            child,
+            limit=limit,
+            start=start,
+            end=end,
+            interval=interval,
+            timeout=timeout,
+            retries=retries,
+        )
+        columns[label] = history["price"].rename(label)
+        selected.append(
+            {
+                "ticker": ticker,
+                "candidate": candidate,
+                "volume": child.volume,
+                "open_interest": child.open_interest,
+                "points": int(len(history)),
+            }
+        )
+    frame = pd.concat(columns.values(), axis=1, join="outer").sort_index()
+    frame = frame.dropna(how="all")
+    frame.index.name = "timestamp"
+    event_market.meta.update(
+        {
+            "multi_series": True,
+            "series_kind": "candidate_probability",
+            "candidate_markets": selected,
+            "candidate_count": len(selected),
+        }
+    )
+    return frame, selected
 
 
 # ---------------------------------------------------------------------------
@@ -1785,7 +1894,27 @@ def fetch(
         )
     limit = max(1, min(int(limit), MAX_LIMIT))
     market = resolve(source, outcome=outcome, timeout=timeout, retries=retries)
-    if market.provider == "kalshi":
+    if (
+        market.provider == "kalshi"
+        and market.meta.get("source_kind") == "event"
+        and market.event_ticker
+        and market.meta.get("market_type") != "perpetual"
+        and series == "price"
+    ):
+        frame, selected = _fetch_kalshi_event_candidates(
+            market,
+            limit=limit,
+            start=start,
+            end=end,
+            interval=interval,
+            timeout=timeout,
+            retries=retries,
+        )
+        market.meta["candidate_markets"] = selected
+        market.meta["multi_series"] = True
+        market.meta["candidate_count"] = len(selected)
+        target = "all"
+    elif market.provider == "kalshi":
         fetcher = (
             _fetch_kalshi_perps if market.meta.get("market_type") == "perpetual" else _fetch_kalshi
         )
@@ -1798,6 +1927,7 @@ def fetch(
             timeout=timeout,
             retries=retries,
         )
+        target = series
     else:
         if series in {"volume", "open_interest"}:
             raise MarketError(
@@ -1814,17 +1944,19 @@ def fetch(
             timeout=timeout,
             retries=retries,
         )
-    if series not in frame.columns:
-        raise MarketError(
-            f"the {market.provider} response has no {series!r} series; "
-            f"available columns: {list(frame.columns)}"
-        )
-    ordered = [series, *(column for column in frame.columns if column != series)]
-    frame = frame[ordered]
+        target = series
+    if not market.meta.get("multi_series"):
+        if series not in frame.columns:
+            raise MarketError(
+                f"the {market.provider} response has no {series!r} series; "
+                f"available columns: {list(frame.columns)}"
+            )
+        ordered = [series, *(column for column in frame.columns if column != series)]
+        frame = frame[ordered]
     frame.index.name = "timestamp"
-    frame.attrs["target"] = series
+    frame.attrs["target"] = None if market.meta.get("multi_series") else target
     frame.attrs["market"] = market.as_meta()
-    return MarketSeries(frame=frame, market=market, target=series)
+    return MarketSeries(frame=frame, market=market, target=target)
 
 
 fetch_market = fetch

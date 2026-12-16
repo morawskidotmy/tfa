@@ -21,6 +21,9 @@ KALSHI_MARKET_URL = (
     "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc/kxhighny-24dec31-t71"
 )
 KALSHI_EVENT_URL = "https://kalshi.com/events/kxhighny-24dec31"
+KALSHI_CANDIDATE_EVENT_URL = (
+    "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+)
 KALSHI_SERIES_URL = "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc"
 KALSHI_API_URL = "https://api.elections.kalshi.com/trade-api/v2/markets/KXHIGHNY-24DEC31-T71"
 KALSHI_PERP_URL = "https://kalshi.com/perps/kxgoldperp"
@@ -60,6 +63,74 @@ KALSHI_EVENT = {
         },
     ],
 }
+
+KALSHI_CANDIDATE_EVENT = {
+    "event": {
+        "event_ticker": "KXPRESNOMD-28",
+        "series_ticker": "KXPRESNOMD",
+        "title": "2028 Democratic presidential nominee",
+        "markets": [
+            {
+                "ticker": "KXPRESNOMD-28-AOC",
+                "event_ticker": "KXPRESNOMD-28",
+                "series_ticker": "KXPRESNOMD",
+                "custom_strike": {"Candidate": "Alexandria Ocasio-Cortez"},
+                "yes_sub_title": "Alexandria Ocasio-Cortez",
+                "volume_fp": "16514288.62",
+                "open_interest_fp": "6700980.78",
+                "status": "active",
+            },
+            {
+                "ticker": "KXPRESNOMD-28-JOSS",
+                "event_ticker": "KXPRESNOMD-28",
+                "series_ticker": "KXPRESNOMD",
+                "custom_strike": {"Candidate": "Jon Ossoff"},
+                "yes_sub_title": "Jon Ossoff",
+                "volume_fp": "14941645.17",
+                "open_interest_fp": "6772099.72",
+                "status": "active",
+            },
+            {
+                "ticker": "KXPRESNOMD-28-GN",
+                "event_ticker": "KXPRESNOMD-28",
+                "series_ticker": "KXPRESNOMD",
+                "custom_strike": {"Candidate": "Gavin Newsom"},
+                "yes_sub_title": "Gavin Newsom",
+                "volume_fp": "14123904.57",
+                "open_interest_fp": "6640773.61",
+                "status": "active",
+            },
+            {
+                "ticker": "KXPRESNOMD-28-CLOSED",
+                "event_ticker": "KXPRESNOMD-28",
+                "series_ticker": "KXPRESNOMD",
+                "custom_strike": {"Candidate": "Closed Candidate"},
+                "volume_fp": "999999999.00",
+                "status": "closed",
+            },
+        ],
+    }
+}
+
+KALSHI_CANDIDATE_CANDLES = {
+    "candlesticks": [
+        {
+            "end_period_ts": 1797288300 + offset * 3600,
+            "price": {"close_dollars": price},
+            "volume_fp": "100.00",
+        }
+        for offset, price in enumerate(("0.15", "0.18", "0.20", "0.23"))
+    ]
+}
+
+KALSHI_CANDIDATE_MARKET = {
+    **KALSHI_MARKET,
+    "series_ticker": "KXPRESNOMD",
+    "event_ticker": "KXPRESNOMD-28",
+    "open_time": "2026-12-01T00:00:00Z",
+    "close_time": "2028-11-07T15:00:00Z",
+}
+
 
 KALSHI_CANDLES = {
     "candlesticks": [
@@ -253,20 +324,29 @@ def kalshi_handler(url: str, params: dict):
                 return {"market": dict(KALSHI_PERP_MARKET, ticker=ticker)}
             raise markets.MarketNotFoundError(f"no margin market {ticker}")
     if path.endswith("/candlesticks"):
+        if "KXPRESNOMD-28" in path:
+            return KALSHI_CANDIDATE_CANDLES
         return KALSHI_CANDLES
     if path.endswith("/markets/trades"):
         return KALSHI_TRADES
     if "/trade-api/v2/markets/" in path:
         ticker = path.rsplit("/", 1)[-1].upper()
+        if ticker.startswith("KXPRESNOMD-28-"):
+            return {"market": dict(KALSHI_CANDIDATE_MARKET, ticker=ticker)}
         market = dict(KALSHI_MARKET, ticker=ticker)
         return {"market": market}
     if "/trade-api/v2/events/" in path:
         event_ticker = path.rsplit("/", 1)[-1].upper()
+        if event_ticker == "KXPRESNOMD-28":
+            return KALSHI_CANDIDATE_EVENT
         if event_ticker == "KXGOLDPERP":
             # /events/<perps-ticker> redirects to /markets/<ticker> on the site.
             raise markets.MarketNotFoundError(f"no event {event_ticker}")
         return KALSHI_EVENT
     if path.endswith("/markets"):
+        event = str(params.get("event_ticker") or "").upper()
+        if event == "KXPRESNOMD-28":
+            return {"markets": KALSHI_CANDIDATE_EVENT["event"]["markets"], "cursor": ""}
         series = params.get("series_ticker")
         if series:
             if str(series).upper() == "KXGOLDPERP":
@@ -300,6 +380,13 @@ def polymarket_handler(url: str, params: dict):
         (KALSHI_MARKET_URL, "kalshi", "market", "market", "kxhighny-24dec31-t71"),
         (KALSHI_SERIES_URL, "kalshi", "series", "series", "kxhighny"),
         (KALSHI_EVENT_URL, "kalshi", "event", "event", "kxhighny-24dec31"),
+        (
+            KALSHI_CANDIDATE_EVENT_URL,
+            "kalshi",
+            "event",
+            "event",
+            "kxpresnomd-28",
+        ),
         (KALSHI_API_URL, "kalshi", "market", "market", "KXHIGHNY-24DEC31-T71"),
         (
             "https://api.elections.kalshi.com/trade-api/v2/events/KXHIGHNY-24DEC31",
@@ -995,3 +1082,76 @@ def test_cli_data_market_smoke(monkeypatch, tmp_path, capsys):
     assert payload["rows"] == 2
     assert payload["market"]["provider"] == "kalshi"
     assert payload["targets"] == ["price"]
+
+
+def test_kalshi_candidate_event_url_returns_three_price_histories(monkeypatch):
+    recorder = install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20)
+    assert result.target == "all"
+    assert list(result.frame.columns) == [
+        "Alexandria Ocasio-Cortez",
+        "Jon Ossoff",
+        "Gavin Newsom",
+    ]
+    assert result.frame.shape == (4, 3)
+    assert result.meta["multi_series"] is True
+    assert result.meta["candidate_count"] == 3
+    assert [row["ticker"] for row in result.meta["candidate_markets"]] == [
+        "KXPRESNOMD-28-AOC",
+        "KXPRESNOMD-28-JOSS",
+        "KXPRESNOMD-28-GN",
+    ]
+    assert len([call for call in recorder.calls if call[0].endswith("/candlesticks")]) == 3
+
+
+def test_data_load_candidate_event_auto_selects_all_three(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    series = load_data(KALSHI_CANDIDATE_EVENT_URL)
+    assert series.targets == [
+        "Alexandria Ocasio-Cortez",
+        "Jon Ossoff",
+        "Gavin Newsom",
+    ]
+    assert series.frame.shape == (4, 3)
+    assert series.meta["market"]["multi_series"] is True
+
+
+def test_three_candidate_histories_render_as_timelines():
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tfa.render import print_forecast
+
+    results = []
+    for i, candidate in enumerate(("Alexandria Ocasio-Cortez", "Jon Ossoff", "Gavin Newsom")):
+        history_values = [0.1 + (i * 0.1) + j * 0.02 for j in range(12)]
+        results.append(
+            {
+                "model": "auto:latest",
+                "engine": "auto",
+                "target": candidate,
+                "horizon": 2,
+                "freq": "D",
+                "data": {"rows": 12, "span": "t0 → t11"},
+                "market": {"multi_series": True, "status": "active"},
+                "history": {
+                    "timestamps": [f"2026-01-{j + 1:02d}" for j in range(12)],
+                    "values": history_values,
+                },
+                "forecast": [
+                    {"timestamp": "2026-01-13", "value": history_values[-1] + 0.01},
+                    {"timestamp": "2026-01-14", "value": history_values[-1] + 0.02},
+                ],
+                "values": [history_values[-1] + 0.01, history_values[-1] + 0.02],
+                "metrics": {},
+                "warnings": [],
+            }
+        )
+    output = StringIO()
+    print_forecast(Console(file=output, force_terminal=False, width=120), {"results": results})
+    text = output.getvalue()
+    for candidate in ("Alexandria Ocasio-Cortez", "Jon Ossoff", "Gavin Newsom"):
+        assert candidate in text
+    assert text.count("Jan 01") == 3
+    assert text.count("+1") == 3

@@ -345,6 +345,9 @@ class Runtime:
         self, series: SeriesData, target: str | None, manifest: Json | None = None
     ) -> list[str]:
         explicit = bool(target)
+        market_meta = (series.meta or {}).get("market", {})
+        if not explicit and market_meta.get("multi_series"):
+            return list(series.targets)
         requested = target or (manifest or {}).get("target")
         if requested in (None, ""):
             return [series.targets[0]]
@@ -371,6 +374,7 @@ class Runtime:
         return {
             "timestamps": [_timestamp(v) for v in index[-take:]],
             "values": [_round(v) for v in values[-take:]],
+            "freq": series.freq,
         }
 
     def forecast(
@@ -436,7 +440,11 @@ class Runtime:
                 )
             forecast = engine.predict(horizon)
             market_meta = series.meta.get("market") if isinstance(series.meta, dict) else None
-            if market_meta and column == "price":
+            is_probability = bool(
+                market_meta
+                and (column == "price" or market_meta.get("series_kind") == "candidate_probability")
+            )
+            if is_probability:
                 forecast.mean = np.clip(forecast.mean, 0.0, 1.0)
                 for attr in ("lower80", "upper80", "lower95", "upper95"):
                     array = getattr(forecast, attr, None)
@@ -463,6 +471,21 @@ class Runtime:
                         else None,
                     }
                 )
+            result_market = market_meta
+            if market_meta and market_meta.get("multi_series"):
+                result_market = dict(market_meta)
+                candidate = next(
+                    (
+                        row
+                        for row in market_meta.get("candidate_markets", [])
+                        if row.get("candidate") == column
+                    ),
+                    None,
+                )
+                if candidate:
+                    result_market["title"] = candidate.get("candidate")
+                    result_market["market_ticker"] = candidate.get("ticker")
+                    result_market["active_candidate"] = candidate
             engine_info = engine.describe()
             result: Json = {
                 "model": ref,
@@ -482,8 +505,8 @@ class Runtime:
                 "warnings": series.warnings,
                 "trained_at": man.get("trained_at"),
             }
-            if market_meta:
-                result["market"] = market_meta
+            if result_market:
+                result["market"] = result_market
             if include_history:
                 result["history"] = self._history(series, column)
             if save and len(targets) == 1:

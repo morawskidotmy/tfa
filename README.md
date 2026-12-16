@@ -177,7 +177,7 @@ Supported URL forms:
 
 What you get:
 
-- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. Event and series URLs pick the most liquid open market; pass a market ticker in the URL to be explicit. If candlesticks are empty, recent trades are used as a fallback.
+- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. A single market URL forecasts that contract. An event URL (including nested pages like `/markets/<series>/<slug>/<event-ticker>`) returns the three most-traded active contracts as separate candidate price series, so `tfa run` draws one historical timeline per candidate. Series URLs still select the most-liquid open contract. If candlesticks are empty, recent trades are used as a fallback.
 - **Kalshi perps** — `/perps/<ticker>` pages (and `/margin/markets/...` API URLs) resolve through the read-only margin/perps API. Perps have no expiry, so event/series tickers are omitted. `price` is **USD per contract**, not a probability, plus `volume`, `open_interest`, `bid` and `ask`; metadata labels `market_type: perpetual`, the underlying ticker, contract size and the current mark price. `/markets/<ticker>` and `/events/<ticker>` links for a perps ticker fall back to the same API.
 - **Polymarket** — YES token price history from the data-api as `price` in `[0, 1]`. Public price history has no per-point volume, so Gamma's aggregate `volume`/`liquidity` are reported in the metadata instead.
 - A pandas `DatetimeIndex` (UTC) with numeric columns; `price` is the default target. `--target volume` (Kalshi) or `--target open_interest` selects another column.
@@ -190,6 +190,12 @@ uv run tfa data 'https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc'
 
 # Perps pages work the same way; price is USD per contract.
 uv run tfa data 'https://kalshi.com/perps/kxgoldperp'
+
+# A Kalshi event URL shows the 3 most-traded active candidate markets as
+# separate price histories, with one timeline graph per candidate.
+uv run tfa run auto \
+  --data 'https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28' \
+  --horizon 12
 
 # Forecast a market probability directly.
 uv run tfa run theta --data 'https://polymarket.com/event/<event-slug>' --horizon 12

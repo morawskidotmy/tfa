@@ -599,14 +599,15 @@ def _normalize(
         warnings.append(f"removed {duplicates} duplicate timestamp(s), keeping the last")
 
     missing = int(values.isna().sum().sum())
+    effective_fill = "ffill" if market_meta and fill == "interpolate" else fill
     if missing:
-        if fill == "drop":
+        if effective_fill == "drop":
             values = values.dropna()
-        elif fill == "zero":
+        elif effective_fill == "zero":
             values = values.fillna(0.0)
-        elif fill == "ffill":
+        elif effective_fill == "ffill":
             values = values.ffill().bfill()
-        elif fill == "none":
+        elif effective_fill == "none":
             warnings.append(f"{missing} missing value(s) left in place")
         else:
             try:
@@ -618,8 +619,8 @@ def _normalize(
             except (ValueError, TypeError):
                 values = values.ffill().bfill()
         filled = int(values.isna().sum().sum())
-        if missing and fill != "none":
-            warnings.append(f"filled {missing - filled} missing value(s) using '{fill}'")
+        if missing and effective_fill != "none":
+            warnings.append(f"filled {missing - filled} missing value(s) using '{effective_fill}'")
     if values.empty:
         raise DataError("no rows left after cleaning missing values")
 

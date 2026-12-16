@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tfa.data import DataError
+from tfa.data import DataError, SeriesData
 from tfa.models import UnknownModelError
 from tfa.runtime import Runtime
 from tfa.store import ModelNotFound
@@ -95,6 +95,38 @@ def test_forecast_from_values_payload(runtime: Runtime):
     )
     assert result["values"] == [8.0, 8.0]
     assert result["freq"] is None
+
+
+def test_market_multi_series_forecasts_each_candidate(runtime: Runtime):
+    index = pd.date_range("2026-01-01", periods=40, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.1, 0.3, 40),
+            "Jon Ossoff": np.linspace(0.3, 0.2, 40),
+            "Gavin Newsom": np.linspace(0.2, 0.15, 40),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+                "candidate_count": 3,
+            }
+        },
+    )
+    result = runtime.forecast("naive", series, horizon=3, evaluate_=False)
+    assert result["targets"] == list(frame.columns)
+    assert [row["target"] for row in result["results"]] == list(frame.columns)
+    assert all(len(row["history"]["values"]) == 40 for row in result["results"])
+    assert all(len(row["forecast"]) == 3 for row in result["results"])
+    assert all(row["market"]["multi_series"] for row in result["results"])
 
 
 def test_train_persists_weights_and_metrics(runtime: Runtime, csv_path: Path):
