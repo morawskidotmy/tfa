@@ -60,6 +60,7 @@ class BaseEngine(ABC):
         self.fitted_ = np.zeros(0)
         self.n_obs_ = 0
         self.freq_: str | None = None
+        self._nonnegative = False
 
     # -- parameters --------------------------------------------------------
     @classmethod
@@ -74,6 +75,7 @@ class BaseEngine(ABC):
         if np.allclose(values, values[0]):
             values = values.copy()  # constant series: models must still return a flat line
         self.n_obs_ = int(values.size)
+        self._nonnegative = bool(values.size and np.all(values >= 0))
         if timestamps is not None:
             self.freq_ = self.params.get("freq")
         self._fit(values)
@@ -101,12 +103,21 @@ class BaseEngine(ABC):
             mean = np.pad(mean, (0, horizon - mean.size), mode="edge")
         mean = mean[:horizon]
         mean[~np.isfinite(mean)] = 0.0
+        if self._nonnegative:
+            # Counts, volumes and probabilities must not go below zero; several
+            # smoothing fits otherwise extrapolate a negative trend off a spike.
+            mean = np.maximum(mean, 0.0)
         sigma = self._sigma(horizon)
+        lower80 = mean - 1.2816 * sigma
+        lower95 = mean - 1.96 * sigma
+        if self._nonnegative:
+            lower80 = np.maximum(lower80, 0.0)
+            lower95 = np.maximum(lower95, 0.0)
         return Forecast(
             mean=mean,
-            lower80=mean - 1.2816 * sigma,
+            lower80=lower80,
             upper80=mean + 1.2816 * sigma,
-            lower95=mean - 1.96 * sigma,
+            lower95=lower95,
             upper95=mean + 1.96 * sigma,
         )
 

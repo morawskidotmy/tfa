@@ -18,6 +18,21 @@ def auto_lags(y: np.ndarray) -> int:
     return int(min(12, max(2, n // 8)))
 
 
+def _ar_radius(coef: np.ndarray) -> float:
+    """Spectral radius of the companion matrix; >1 means explosive recursion."""
+    p = int(coef.size)
+    if p == 0:
+        return 0.0
+    companion = np.zeros((p, p))
+    companion[0, :] = coef
+    if p > 1:
+        companion[1:, :-1] = np.eye(p - 1)
+    try:
+        return float(np.max(np.abs(np.linalg.eigvals(companion))))
+    except np.linalg.LinAlgError:  # pragma: no cover - defensive
+        return float("inf")
+
+
 class AREngine(BaseEngine):
     name = "ar"
     family = "regression"
@@ -37,6 +52,16 @@ class AREngine(BaseEngine):
         rows = np.column_stack([y[p - i - 1 : y.size - i - 1] for i in range(p)])
         return rows, y[p:]
 
+    @staticmethod
+    def _solve(Xs: np.ndarray, ys: np.ndarray, alpha: float) -> np.ndarray:
+        if alpha > 0:
+            gram = Xs.T @ Xs + alpha * np.eye(Xs.shape[1])
+            try:
+                return np.linalg.solve(gram, Xs.T @ ys)
+            except np.linalg.LinAlgError:  # pragma: no cover - defensive
+                return np.asarray(np.linalg.lstsq(Xs, ys, rcond=None)[0], float)
+        return np.asarray(np.linalg.lstsq(Xs, ys, rcond=None)[0], float)
+
     def _fit(self, y: np.ndarray) -> None:
         self.lags_ = self._resolve_lags(y)
         X, target = self._design(y)
@@ -48,11 +73,16 @@ class AREngine(BaseEngine):
         self.y_std_ = float(target.std()) or 1.0
         ys = (target - self.y_mean_) / self.y_std_
         alpha = float(self.params.get("alpha") or 0.0)
-        if alpha > 0:
-            gram = Xs.T @ Xs + alpha * np.eye(Xs.shape[1])
-            coef = np.linalg.solve(gram, Xs.T @ ys)
-        else:
-            coef, *_ = np.linalg.lstsq(Xs, ys, rcond=None)
+        coef = self._solve(Xs, ys, alpha)
+        # Recursive multi-step AR forecasts explode when the fitted polynomial
+        # sits outside the unit circle. Shrink the coefficients (ridge) until
+        # the recursion is stable instead of emitting 1e9 forecasts.
+        for _ in range(10):
+            if _ar_radius(coef) <= 0.995:
+                break
+            alpha = max(1e-4, alpha * 4 if alpha > 0 else 1e-2)
+            coef = self._solve(Xs, ys, alpha)
+        self.alpha_ = float(alpha)
         self.coef_ = np.asarray(coef, float)
         fitted = np.empty_like(y)
         fitted[: self.lags_] = y[: self.lags_]

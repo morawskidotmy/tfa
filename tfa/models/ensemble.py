@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from ..metrics import mase
+from ..metrics import backtest, mase
 from .base import BaseEngine, ModelError
 from .utils import resolve_seasonality
 
@@ -80,17 +80,36 @@ class EnsembleEngine(BaseEngine):
         params = self._candidate_params(m)
 
         scored: list[tuple[str, float]] = []
+        windows = max(1, int(self.params.get("windows") or 3))
         for name in names:
-            try:
-                engine = build_engine(name, params)
-                engine.fit(train)
-                pred = engine.predict(holdout).mean
-                score = mase(truth, pred, train, m)
+            score: float | None = None
+            if windows > 1:
+                try:
+                    # Rolling-origin scoring is far less noisy than a single
+                    # holdout and keeps `auto` from over-fitting one window.
+                    report = backtest(
+                        lambda n=name: build_engine(n, params),
+                        y,
+                        horizon=holdout,
+                        windows=windows,
+                        seasonality=m,
+                        step=holdout,
+                    )
+                    if report.get("mase") is not None:
+                        score = float(report["mase"])
+                except Exception:  # noqa: BLE001 - fall through to the holdout
+                    score = None
+            if score is None:
+                try:
+                    engine = build_engine(name, params)
+                    engine.fit(train)
+                    pred = engine.predict(holdout).mean
+                    score = mase(truth, pred, train, m)
+                except Exception:  # noqa: BLE001 - auto mode must survive weak candidates
+                    continue
                 if not np.isfinite(score):
                     score = float(np.mean(np.abs(truth - pred)))
-                scored.append((name, float(score)))
-            except Exception:  # noqa: BLE001 - auto mode must survive weak candidates
-                continue
+            scored.append((name, float(score)))
 
         if not scored:
             engine = build_engine("seasonal_naive", params)

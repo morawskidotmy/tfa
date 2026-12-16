@@ -260,9 +260,9 @@ These run immediately with no optional dependencies:
 | `ar`, `ridge` | regression | autoregressive OLS / ridge |
 | `mlp` | neural | numpy MLP trained with Adam, recursive multi-step, fine-tunable |
 | `ensemble` | ensemble | inverse-MASE weighted blend of candidate engines |
-| `auto` | ensemble | best candidate by holdout MASE |
+| `auto` | ensemble | best candidate by rolling-origin MASE |
 
-Every engine returns a point forecast plus 80% and 95% intervals, and is evaluated with MASE, MAE, RMSE, sMAPE and WAPE. `auto` scores `seasonal_naive`, `theta`, `holt_winters`, `arima`, `prophet` and `ridge` on a holdout; override the pool with `--param candidates=theta,holt_winters`.
+Every engine returns a point forecast plus 80% and 95% intervals, and is evaluated with MASE, MAE, RMSE, sMAPE and WAPE. `auto` scores `seasonal_naive`, `theta`, `holt_winters`, `arima`, `prophet` and `ridge` with three rolling-origin backtests (override the pool with `--param candidates=theta,holt_winters`, or the window count with `--param windows=1`); `ensemble` blends the same candidates with inverse-MASE weights. Seasonality is inferred from the ACF (24 for hourly, 7 for daily, 12 for monthly) unless you pin `PARAM seasonality`, and non-negative series never receive negative point or lower-bound forecasts.
 
 ### Catalog backends
 

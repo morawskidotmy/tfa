@@ -302,3 +302,57 @@ def test_constant_series_is_supported():
 def test_base_engine_abstract():
     with pytest.raises(TypeError):
         BaseEngine()
+
+
+def _wave(period: int, cycles: int, amplitude: float = 10.0, base: float = 100.0):
+    t = np.arange(period * cycles)
+    return base + amplitude * np.sin(2 * np.pi * t / period) + 0.01 * t
+
+
+def test_infer_seasonality_survives_smooth_trends():
+    hourly = _wave(24, 45)
+    assert infer_seasonality(hourly) == 24
+    weekly = _wave(7, 60)
+    assert infer_seasonality(weekly) == 7
+    # a long lag must not win just because its second harmonic is unavailable
+    noisy = hourly + np.random.default_rng(0).normal(0, 0.2, hourly.size)
+    assert infer_seasonality(noisy) == 24
+
+
+def test_nonnegative_series_never_forecasts_below_zero():
+    y = np.array([5.0] * 40 + [1000.0, 700.0, 300.0, 80.0, 20.0])
+    engine = build_engine("holt", {"alpha": 0.95, "beta": 0.6}).fit(y)
+    forecast = engine.predict(8)
+    assert np.all(forecast.mean >= 0)
+    assert np.all(forecast.lower80 >= 0)
+    assert np.all(forecast.lower95 >= 0)
+
+
+def test_negative_series_can_forecast_below_zero():
+    y = np.linspace(10.0, -10.0, 20)
+    forecast = build_engine("drift").fit(y).predict(5)
+    assert np.all(forecast.mean < 0)
+
+
+def test_ar_shrinks_explosive_coefficients():
+    from tfa.models.regression import _ar_radius
+
+    rng = np.random.default_rng(7)
+    y = np.zeros(200)
+    y[0] = 1.0
+    for t in range(1, y.size):
+        y[t] = 1.3 * y[t - 1] + rng.normal(0, 0.1)
+    engine = build_engine("ar").fit(y / np.abs(y).max())
+    assert _ar_radius(np.asarray(engine.coef_)) <= 0.995
+    forecast = engine.predict(24).mean
+    assert np.all(np.isfinite(forecast))
+    assert np.max(np.abs(forecast)) < 1e6
+
+
+def test_auto_scores_candidates_on_rolling_windows(seasonal_y: np.ndarray):
+    auto = build_engine(
+        "auto", {"seasonality": 12, "candidates": "theta,holt_winters,seasonal_naive"}
+    ).fit(seasonal_y)
+    assert auto.mode_ == "best"
+    assert auto.candidate_names_
+    assert np.all(np.isfinite(auto.predict(6).mean))

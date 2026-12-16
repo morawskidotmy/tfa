@@ -10,8 +10,10 @@ import numpy as np
 def infer_seasonality(y: np.ndarray, max_period: int | None = None) -> int:
     """Infer a dominant period from the autocorrelation of the detrended series.
 
-    Returns ``1`` when no credible period exists.  Errs on the side of the
-    smallest strong lag so that e.g. quarterly data is not mistaken for yearly.
+    A raw ACF peak alone is not enough: a smooth trending series peaks at lag 2
+    even when the real cycle is 24.  Each lag is therefore scored together with
+    its harmonics (``lag``, ``2*lag``, ``3*lag``) so only persistent cycles win.
+    Returns ``1`` when no credible period exists.
     """
     y = np.asarray(y, float).reshape(-1)
     n = y.size
@@ -24,24 +26,37 @@ def infer_seasonality(y: np.ndarray, max_period: int | None = None) -> int:
     var = float(np.dot(detrended, detrended))
     if var <= 1e-12:
         return 1
-    best_lag, best_acf = 1, 0.0
-    acfs = {}
+    acfs: dict[int, float] = {}
     for lag in range(2, limit + 1):
         a = detrended[:-lag]
         b = detrended[lag:]
         denom = np.sqrt(float(np.dot(a, a) * np.dot(b, b)))
         if denom <= 1e-12:
             continue
-        acf = float(np.dot(a, b) / denom)
-        acfs[lag] = acf
-        if acf > best_acf:
-            best_lag, best_acf = lag, acf
-    if best_acf < 0.25:
+        acfs[lag] = float(np.dot(a, b) / denom)
+    if not acfs:
         return 1
-    # Prefer the smallest lag within 90% of the peak (avoids 24 for hourly data
-    # whose true cycle is 24 while 12 is almost as strong).
-    for lag in sorted(acfs):
-        if acfs[lag] >= 0.9 * best_acf and n >= 2 * lag:
+    scores: dict[int, float] = {}
+    for lag, acf in acfs.items():
+        if acf <= 0.05:
+            continue
+        # A lag whose second harmonic is out of range has no way to prove the
+        # cycle is persistent, so it gets an unfairly high raw-ACF score. Keep
+        # only cycles that repeat at least twice inside the search window.
+        if lag * 2 > limit:
+            continue
+        harmonics = [acf] + [acfs[lag * k] for k in (2, 3) if lag * k in acfs]
+        scores[lag] = sum(harmonics) / len(harmonics)
+    if not scores:
+        return 1
+    best_lag = max(scores, key=scores.__getitem__)
+    best_score = scores[best_lag]
+    if best_score < 0.2:
+        return 1
+    # Prefer the smallest period that explains almost as much as the best one,
+    # so a 12-month cycle is not reported as its 24-month harmonic.
+    for lag in sorted(scores):
+        if scores[lag] >= 0.92 * best_score and n >= 2 * lag:
             return int(lag)
     return int(best_lag)
 
