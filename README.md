@@ -61,7 +61,7 @@ The examples below use `uv run tfa`; with the environment activated, plain `tfa`
 Optional backends and formats:
 
 ```bash
-uv sync --extra hf        # torch + transformers for foundation models
+uv sync --extra hf        # torch + transformers + chronos-forecasting
 uv sync --extra neural    # neuralforecast (PatchTST, N-HiTS, TFT, …)
 uv sync --extra stats     # statsforecast (AutoARIMA, MSTS, TBATS, …)
 uv sync --extra darts     # darts (BATS, Kalman, …)
