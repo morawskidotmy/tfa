@@ -408,9 +408,15 @@ class Runtime:
 
         results: list[Json] = []
         saved = False
+        shared: tuple[Any, Json] | None = None
         for column in targets:
             y = series.values(column)
-            engine, man = self.store.load_engine(ref, params)
+            if shared is not None:
+                engine, man = shared
+            else:
+                engine, man = self.store.load_engine(ref, params)
+                if len(targets) > 1:
+                    shared = (engine, man)
             catalog_entry = self._lookup(man.get("catalog") or man.get("engine") or ref)
             if catalog_entry is not None and catalog_entry.backend != "builtin":
                 engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
@@ -509,6 +515,9 @@ class Runtime:
                 result["market"] = result_market
             if include_history:
                 result["history"] = self._history(series, column)
+            latest = float(y[-1])
+            result["latest"] = _round(latest)
+            result["delta"] = _round(records[-1]["value"] - latest) if records else 0.0
             if save and len(targets) == 1:
                 self.store.save_engine(ref, engine)
                 self.store.update(

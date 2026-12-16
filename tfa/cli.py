@@ -76,6 +76,25 @@ def _add_market_args(parser: argparse.ArgumentParser) -> None:
         "--market-outcome",
         help="Polymarket outcome: yes, no, index or label (default: yes)",
     )
+    parser.add_argument(
+        "--market-candidates",
+        help="Kalshi event contracts to chart: an integer or 'all' (default: 3)",
+    )
+
+
+def _parse_candidates(value: Any) -> int | str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in {"", "all", "every", "*", "0"}:
+        return "all"
+    try:
+        number = int(text)
+    except ValueError:
+        raise ValueError(
+            f"--market-candidates must be an integer or 'all', not {value!r}"
+        ) from None
+    return max(1, number)
 
 
 def _add_data_args(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
@@ -115,6 +134,7 @@ def _market_options(args: argparse.Namespace) -> dict[str, Any]:
         "end": getattr(args, "market_end", None),
         "interval": getattr(args, "market_interval", None),
         "outcome": getattr(args, "market_outcome", None),
+        "candidates": _parse_candidates(getattr(args, "market_candidates", None)),
     }
     return {key: value for key, value in values.items() if value is not None}
 
@@ -625,6 +645,13 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
         emit=args.emit,
         max_updates=args.max_updates,
         duration=args.duration,
+        market_series=args.market_series,
+        market_limit=args.market_limit,
+        market_start=args.market_start,
+        market_end=args.market_end,
+        market_interval=args.market_interval,
+        market_outcome=args.market_outcome,
+        market_candidates=_parse_candidates(args.market_candidates),
     )
     runner = LiveRunner(runtime, options)
     try:
@@ -691,9 +718,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--save", action="store_true", help="persist fitted weights")
     run.add_argument(
         "--chart",
-        choices=["bars", "both", "spark", "none"],
-        default="bars",
-        help="terminal chart style (termgraph bars; 'both' adds a sparkline; 'none' disables)",
+        choices=["line", "bars", "both", "spark", "none"],
+        default="line",
+        help="terminal chart style: braille line (default), termgraph bars, both, "
+        "sparkline only, or none",
     )
     _add_output(run)
 

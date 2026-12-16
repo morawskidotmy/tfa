@@ -1099,29 +1099,95 @@ def test_cli_data_market_smoke(monkeypatch, tmp_path, capsys):
     assert payload["targets"] == ["price"]
 
 
-def test_kalshi_candidate_event_url_returns_three_price_histories(monkeypatch):
+def test_kalshi_candidate_event_url_returns_all_active_contracts(monkeypatch):
     recorder = install_http(monkeypatch, kalshi_handler)
-    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20, candidates="all")
     assert result.target == "all"
+    assert list(result.frame.columns) == [
+        "Jon Ossoff",
+        "Gavin Newsom",
+        "Pete Buttigieg",
+        "Alexandria Ocasio-Cortez",
+    ]
+    assert result.meta["multi_series"] is True
+    assert result.meta["candidate_count"] == 4
+    assert result.meta["candidate_markets"][0]["implied_probability"] == pytest.approx(0.23)
+    assert len([call for call in recorder.calls if call[0].endswith("/candlesticks")]) == 4
+
+
+def test_kalshi_candidate_event_defaults_to_three_contracts(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20)
+    assert result.meta["candidate_count"] == 3
+    assert list(result.frame.columns) == ["Jon Ossoff", "Gavin Newsom", "Pete Buttigieg"]
+
+
+def test_kalshi_candidate_event_url_can_limit_candidates(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20, candidates=3)
     assert list(result.frame.columns) == ["Jon Ossoff", "Gavin Newsom", "Pete Buttigieg"]
     assert result.frame.shape == (4, 3)
-    assert result.meta["multi_series"] is True
-    assert result.meta["candidate_count"] == 3
-    assert [row["ticker"] for row in result.meta["candidate_markets"]] == [
-        "KXPRESNOMD-28-JOSS",
-        "KXPRESNOMD-28-GN",
-        "KXPRESNOMD-28-PB",
+
+
+def test_kalshi_candidate_event_skips_contracts_without_history(monkeypatch):
+    def handler(url: str, params: dict) -> dict:
+        dead = params.get("ticker") == "KXPRESNOMD-28-PB" or "KXPRESNOMD-28-PB" in url
+        if dead and url.endswith(("/candlesticks", "/markets/trades")):
+            return {"candlesticks": [], "trades": []}
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, handler)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20)
+    assert list(result.frame.columns) == [
+        "Jon Ossoff",
+        "Gavin Newsom",
+        "Alexandria Ocasio-Cortez",
     ]
-    assert result.meta["candidate_markets"][0]["implied_probability"] == pytest.approx(0.23)
-    assert len([call for call in recorder.calls if call[0].endswith("/candlesticks")]) == 3
+    assert result.meta["candidate_count"] == 3
+    assert [row["ticker"] for row in result.meta["skipped_candidates"]] == ["KXPRESNOMD-28-PB"]
 
 
-def test_data_load_candidate_event_auto_selects_all_three(monkeypatch):
+def test_kalshi_candidate_event_backfills_when_candidate_is_empty(monkeypatch):
+    """A dead top contract must not reduce the requested chart count."""
+
+    def handler(url: str, params: dict) -> dict:
+        dead = params.get("ticker") == "KXPRESNOMD-28-JOSS" or "KXPRESNOMD-28-JOSS" in url
+        if dead and url.endswith(("/candlesticks", "/markets/trades")):
+            return {"candlesticks": [], "trades": []}
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, handler)
+    result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20, candidates=3)
+    assert list(result.frame.columns) == [
+        "Gavin Newsom",
+        "Pete Buttigieg",
+        "Alexandria Ocasio-Cortez",
+    ]
+    assert result.meta["candidate_count"] == 3
+
+
+def test_data_load_candidate_event_auto_selects_all(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    series = load_data(KALSHI_CANDIDATE_EVENT_URL, market_candidates="all")
+    assert series.targets == [
+        "Jon Ossoff",
+        "Gavin Newsom",
+        "Pete Buttigieg",
+        "Alexandria Ocasio-Cortez",
+    ]
+    assert series.meta["market"]["multi_series"] is True
+
+
+def test_data_load_candidate_event_defaults_to_three(monkeypatch):
     install_http(monkeypatch, kalshi_handler)
     series = load_data(KALSHI_CANDIDATE_EVENT_URL)
-    assert series.targets == ["Jon Ossoff", "Gavin Newsom", "Pete Buttigieg"]
+    assert len(series.targets) == 3
+
+
+def test_data_load_candidate_event_respects_limit(monkeypatch):
+    install_http(monkeypatch, kalshi_handler)
+    series = load_data(KALSHI_CANDIDATE_EVENT_URL, market_candidates=3)
     assert series.frame.shape == (4, 3)
-    assert series.meta["market"]["multi_series"] is True
 
 
 def test_three_candidate_histories_render_as_timelines():
@@ -1161,5 +1227,6 @@ def test_three_candidate_histories_render_as_timelines():
     text = output.getvalue()
     for candidate in ("Alexandria Ocasio-Cortez", "Jon Ossoff", "Gavin Newsom"):
         assert candidate in text
-    assert text.count("Jan 01") == 3
-    assert text.count("+1") == 3
+    assert text.count("Legend:") == 1
+    assert "Jon Ossoff" in text
+    assert "Gavin Newsom" in text

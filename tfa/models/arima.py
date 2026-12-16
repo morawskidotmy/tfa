@@ -70,18 +70,23 @@ def _css(z: np.ndarray, c: float, phi: np.ndarray, theta: np.ndarray) -> tuple[n
     eps = np.zeros(n)
     sse = 0.0
     start = p
-    for t in range(start, n):
-        ar = float(np.dot(phi, z[t - p : t][::-1])) if p else 0.0
-        ma = 0.0
-        if q:
-            lagged = eps[max(0, t - q) : t][::-1]
-            if lagged.size < q:
-                lagged = np.r_[lagged, np.zeros(q - lagged.size)]
-            ma = float(np.dot(theta, lagged))
-        pred = c + ar + ma
-        err = z[t] - pred
-        eps[t] = err
-        sse += err * err
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for t in range(start, n):
+            ar = float(np.dot(phi, z[t - p : t][::-1])) if p else 0.0
+            ma = 0.0
+            if q:
+                lagged = eps[max(0, t - q) : t][::-1]
+                if lagged.size < q:
+                    lagged = np.r_[lagged, np.zeros(q - lagged.size)]
+                ma = float(np.dot(theta, lagged))
+            pred = c + ar + ma
+            err = z[t] - pred
+            eps[t] = err
+            sse += err * err
+            if not math.isfinite(sse):
+                # Numerical escape hatch: tell the optimiser this region is bad
+                # instead of letting inf/nan leak into SciPy and the console.
+                return np.zeros(n), _PENALTY
     return eps, sse
 
 
@@ -133,7 +138,8 @@ def _estimate_arma(z: np.ndarray, p: int, q: int, maxiter: int = 250) -> dict:
         phi = params[1 : 1 + p]
         theta = params[1 + p :]
         _, sse = _css(z, c, phi, theta)
-        return sse / max(1, n - p) + _stationarity_penalty(phi, theta)
+        value = sse / max(1, n - p) + _stationarity_penalty(phi, theta)
+        return value if math.isfinite(value) else _PENALTY
 
     x0 = np.r_[c0, phi0, theta0]
     bounds = [(-5.0, 5.0)] + [(-1.45, 1.45)] * (p + q)

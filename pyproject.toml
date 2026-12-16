@@ -23,6 +23,7 @@ dependencies = [
   "rich>=13.7",
   "textual>=0.80",
   "termgraph>=0.5",
+  "plotille>=6.0.5",
 ]
 
 [project.optional-dependencies]

@@ -120,6 +120,203 @@ def termgraph_forecast(records: list[dict[str, Any]], *, width: int = 42, limit:
     return termgraph_bars(values, labels, width=width, fmt=fmt)
 
 
+PALETTE = (33, 39, 201, 46, 208, 129, 226, 51, 196, 99, 21, 160)
+
+
+def _plot_datetime(value: Any):
+    """Parse a timestamp to a naive UTC datetime for plotille."""
+    try:
+        import pandas as pd
+
+        stamp = pd.Timestamp(str(value))
+        if stamp is pd.NaT:
+            return None
+        if stamp.tzinfo is not None:
+            stamp = stamp.tz_convert("UTC").tz_localize(None)
+        return stamp.to_pydatetime()
+    except (ValueError, TypeError):
+        return None
+
+
+def _plot_series(
+    history: dict[str, Any] | None,
+    forecast: list[dict[str, Any]] | None,
+    *,
+    max_points: int = 60,
+) -> tuple[list[tuple[Any, float]], list[tuple[Any, float]]]:
+    """Collect finite (x, value) points, evenly thinned.
+
+    ``x`` is a datetime when the timestamps parse, otherwise the integer step so
+    plain value-only series still get a chart.
+    """
+    history = history or {}
+    stamps = [value for value in (history.get("timestamps") or [])]
+    values = [float(value) for value in (history.get("values") or [])]
+    hist: list[tuple[Any, float]] = []
+    for index, (stamp, value) in enumerate(zip(stamps, values, strict=False)):
+        if not np.isfinite(value):
+            continue
+        parsed = _plot_datetime(stamp)
+        hist.append((parsed if parsed is not None else float(index), value))
+    if len(hist) > max_points:
+        step = max(1, len(hist) // max_points)
+        hist = hist[::step]
+    fut: list[tuple[Any, float]] = []
+    for offset, record in enumerate(forecast or []):
+        try:
+            value = float(record.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(value):
+            continue
+        parsed = _plot_datetime(record.get("timestamp"))
+        fut.append((parsed if parsed is not None else float(len(stamps) + offset), value))
+    return hist, fut
+
+
+def _time_axis(points: list[tuple[Any, float]]) -> tuple[bool, str]:
+    """Return ``(is_datetime, caption)`` for the points' x axis."""
+    stamps = [stamp for stamp, _ in points if hasattr(stamp, "strftime")]
+    if not stamps:
+        xs = [float(stamp) for stamp, _ in points if isinstance(stamp, (int, float))]
+        if not xs:
+            return False, ""
+        return False, f"step {min(xs):g} → {max(xs):g}"
+    start, end = min(stamps), max(stamps)
+    return True, f"{start.strftime('%b %d %H:%M')} → {end.strftime('%b %d %H:%M')}"
+
+
+def _register_time_ticks(figure) -> None:
+    """Teach plotille to label a datetime axis readably ("Dec 13", "16:30")."""
+    seen: set[tuple[int, int, int]] = set()
+
+    def formatter(value, chars: int, delta, left: bool = False) -> str:
+        days = getattr(delta, "days", 0)
+        seconds = getattr(delta, "total_seconds", lambda: 0.0)()
+        if seconds <= 86400:
+            text = value.strftime("%H:%M")
+        elif days <= 10 and chars >= 13:
+            text = value.strftime("%b %d %H:%M")
+        elif days <= 10:
+            key = (value.year, value.month, value.day)
+            text = value.strftime("%b %d") if key not in seen else ""
+            seen.add(key)
+        else:
+            text = value.strftime("%b %d") if chars < 10 else value.strftime("%Y-%m-%d")
+        return text.ljust(chars) if left else text.rjust(chars)
+
+    from datetime import datetime
+
+    figure.register_label_formatter(datetime, formatter)
+
+
+def line_chart(
+    history: dict[str, Any] | None,
+    forecast: list[dict[str, Any]] | None = None,
+    *,
+    width: int = 80,
+    height: int = 18,
+    title: str | None = None,
+    y_label: str = "value",
+) -> str:
+    """A braille line chart of history plus the forecast, with a readable time axis."""
+    try:
+        import plotille
+    except ImportError:  # pragma: no cover - declared dependency
+        return ""
+    hist, fut = _plot_series(history, forecast)
+    if len(hist) + len(fut) < 2:
+        return ""
+    hist_x = [stamp for stamp, _ in hist]
+    hist_y = [value for _, value in hist]
+    fut_x = [stamp for stamp, _ in fut]
+    fut_y = [value for _, value in fut]
+    if hist_x and fut_x:
+        fut_x.insert(0, hist_x[-1])
+        fut_y.insert(0, hist_y[-1])
+    is_time, caption = _time_axis([*hist, *fut])
+    figure = plotille.Figure()
+    figure.width = max(30, width)
+    figure.height = max(8, height)
+    figure.color_mode = "byte"
+    figure.x_label = "time" if is_time else "step"
+    figure.y_label = y_label[:8]
+    if is_time:
+        _register_time_ticks(figure)
+    if hist_y:
+        figure.plot(hist_x, hist_y, label="history", lc=33)
+    if fut_y:
+        figure.plot(fut_x, fut_y, label="forecast", lc=201)
+    combined = [value for value in (*hist_y, *fut_y) if np.isfinite(value)]
+    if combined and min(combined) >= 0 and max(combined) <= 1:
+        figure.set_y_limits(min_=0.0, max_=min(1.0, max(combined) * 1.15 + 0.01))
+    try:
+        rendered = figure.show(legend=True)
+    except (ValueError, TypeError, ZeroDivisionError):
+        return ""
+    heading = f"{title}\n" if title else ""
+    return (
+        f"{heading}{caption}\n{rendered}".rstrip() if caption else f"{heading}{rendered}".rstrip()
+    )
+
+
+def multi_series_chart(
+    items: list[dict[str, Any]],
+    *,
+    width: int = 88,
+    height: int = 22,
+    title: str | None = None,
+    max_points: int = 40,
+    show_forecast: bool = True,
+) -> str:
+    """Draw many histories plus their forecast tails as one dated line chart."""
+    try:
+        import plotille
+    except ImportError:  # pragma: no cover - declared dependency
+        return ""
+    series: list[tuple[str, int, list[tuple[Any, float]], list[tuple[Any, float]]]] = []
+    all_points: list[tuple[Any, float]] = []
+    for index, item in enumerate(items):
+        hist, fut = _plot_series(
+            item.get("history"),
+            item.get("forecast") if show_forecast else [],
+            max_points=max_points,
+        )
+        if len(hist) < 2:
+            continue
+        label = str(item.get("target") or f"series {index + 1}")
+        series.append((label, index, hist, fut))
+        all_points.extend([*hist, *fut])
+    if not series:
+        return ""
+    is_time, caption = _time_axis(all_points)
+    figure = plotille.Figure()
+    figure.width = max(40, width)
+    figure.height = max(10, height)
+    figure.color_mode = "byte"
+    figure.x_label = "time" if is_time else "step"
+    figure.y_label = "prob"
+    if is_time:
+        _register_time_ticks(figure)
+    bounds: list[float] = []
+    for label, index, hist, fut in series:
+        xs = [stamp for stamp, _ in hist] + [stamp for stamp, _ in fut]
+        ys = [value for _, value in hist] + [value for _, value in fut]
+        color = PALETTE[index % len(PALETTE)]
+        figure.plot(xs, ys, label=label, lc=color)
+        bounds.extend(ys)
+    if bounds and min(bounds) >= 0 and max(bounds) <= 1:
+        figure.set_y_limits(min_=0.0, max_=min(1.0, max(bounds) * 1.15 + 0.01))
+    try:
+        rendered = figure.show(legend=True)
+    except (ValueError, TypeError, ZeroDivisionError):
+        return ""
+    heading = f"{title}\n" if title else ""
+    return (
+        f"{heading}{caption}\n{rendered}".rstrip() if caption else f"{heading}{rendered}".rstrip()
+    )
+
+
 def termgraph_timeline(
     history: dict[str, Any] | None,
     forecast: list[dict[str, Any]] | None = None,
@@ -198,6 +395,39 @@ def termgraph_timeline(
         return ""
     heading = f"{title} · history → forecast" if title else "history → forecast"
     return f"{heading}\n{bars}"
+
+
+def _plot_date(value: Any) -> str:
+    try:
+        import pandas as pd
+
+        stamp = pd.Timestamp(str(value))
+        if stamp is pd.NaT:
+            return str(value)
+        return stamp.strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        return str(value)[:10]
+
+
+def multi_series_table(items: list[dict[str, Any]], horizon: int) -> Table:
+    table = Table(box=box.SIMPLE_HEAD, pad_edge=False, show_edge=False, header_style="bold")
+    table.add_column("candidate")
+    table.add_column("now", justify="right")
+    table.add_column(f"+{horizon}", justify="right", style="cyan")
+    table.add_column("change", justify="right")
+    for item in sorted(items, key=lambda row: row.get("latest") or 0, reverse=True):
+        latest = item.get("latest")
+        forecast = item.get("values") or []
+        delta = item.get("delta")
+        style = "green" if (delta or 0) > 0 else "red" if (delta or 0) < 0 else "dim"
+        change = Text(f"{delta:+.3f}", style=style) if delta is not None else Text("—")
+        table.add_row(
+            str(item.get("target")),
+            human_number(latest),
+            human_number(forecast[-1] if forecast else None),
+            change,
+        )
+    return table
 
 
 def spark_panel(history: Any, forecast: Any, width: int = 56) -> Text:
@@ -298,6 +528,12 @@ def print_forecast(
     chart_width: int = 42,
 ) -> None:
     results = result.get("results") if "results" in result else [result]
+    multi = len(results) > 1 and any(
+        (item.get("market") or {}).get("multi_series") for item in results
+    )
+    if multi:
+        _print_multi_forecast(console, results, chart=chart, chart_width=chart_width)
+        return
     for item in results:
         header = Text()
         header.append(str(item.get("model")), style="bold")
@@ -332,21 +568,88 @@ def print_forecast(
             )
             if timeline:
                 blocks.append(Text(timeline))
-        elif chart in {"spark", "both"} and item.get("history") and not resolved:
+        elif chart in {"line", "both"} and item.get("history") and not resolved:
+            rendered = line_chart(
+                item["history"],
+                item.get("forecast") or [],
+                width=max(50, chart_width),
+                height=16,
+                title=str(item.get("target") or "forecast"),
+                y_label=str(item.get("target") or "value"),
+            )
+            if rendered:
+                console.print(Text(rendered), soft_wrap=True)
+        elif chart == "spark" and item.get("history") and not resolved:
             blocks.append(spark_panel(item["history"].get("values"), item.get("values"), width=56))
-        if not is_multi_market and chart in {"bars", "both"} and not resolved:
+        if not is_multi_market and chart == "bars" and not resolved:
             bars = termgraph_forecast(item.get("forecast") or [], width=chart_width)
             if bars:
                 blocks.append(Text(bars))
             else:
                 blocks.append(Text("chart unavailable for these values", style="dim"))
-        elif chart in {"bars", "both"} and resolved:
+        elif chart == "bars" and resolved:
             blocks.append(Text("chart omitted: market is closed/resolved", style="yellow"))
         blocks.append(metrics_line(item.get("metrics")))
         warnings = item.get("warnings") or []
         for warning in warnings:
             blocks.append(Text(f"note: {warning}", style="yellow"))
         console.print(Panel(Group(*blocks), box=box.ROUNDED, expand=False))
+
+
+def _print_multi_forecast(
+    console: Console,
+    items: list[dict[str, Any]],
+    *,
+    chart: str,
+    chart_width: int,
+) -> None:
+    first = items[0]
+    market = first.get("market") or {}
+    horizon = int(first.get("horizon") or 0)
+    title = str(market.get("event_title") or market.get("title") or "probability forecast")
+    header = Text()
+    header.append(str(first.get("model")), style="bold")
+    header.append(f"  {title}", style="cyan")
+    header.append(f"  engine={first.get('engine')}", style="dim")
+    header.append(f"  {first.get('freq') or 'index'}", style="dim")
+    header.append(f"  {len(items)} contracts", style="dim")
+    console.print(header)
+    for warning in first.get("warnings") or []:
+        console.print(Text(f"note: {warning}", style="yellow"))
+    if chart in {"line", "both"}:
+        terminal_width = getattr(console.size, "width", 100)
+        rendered = multi_series_chart(
+            items,
+            width=max(40, min(terminal_width - 2, chart_width * 2)),
+            height=min(40, max(18, len(items) + 13)),
+            title=title,
+        )
+        if rendered:
+            console.print(Text(rendered), soft_wrap=True)
+        else:
+            console.print(Text("chart unavailable for these series", style="yellow"))
+    if chart in {"bars", "both"}:
+        for item in items:
+            timeline = termgraph_timeline(
+                item.get("history"),
+                item.get("forecast"),
+                width=max(24, chart_width),
+                title=str(item.get("target") or "price"),
+            )
+            if timeline:
+                console.print(Text(timeline))
+    elif chart == "spark":
+        for item in items:
+            console.print(
+                Text(str(item.get("target") or "price"), style="bold")
+                + Text("  ")
+                + spark_panel(
+                    (item.get("history") or {}).get("values"),
+                    item.get("values"),
+                    width=max(40, chart_width - 8),
+                )
+            )
+    console.print(multi_series_table(items, horizon))
 
 
 def print_train(console: Console, result: dict[str, Any]) -> None:
@@ -392,18 +695,37 @@ def live_event(console: Console, event: dict[str, Any], *, verbose: bool = False
             text.append("  (old weights forecasting, replacement training)", style="yellow")
         console.print(text)
         records = event.get("forecast") or []
-        if reason == "initial" or verbose:
+        market_items = event.get("market_items") or []
+        if market_items:
+            title = str(
+                (event.get("market") or {}).get("event_title")
+                or (event.get("market") or {}).get("title")
+                or "probability forecast"
+            )
+            if reason == "initial" or verbose:
+                terminal_width = getattr(console.size, "width", 100)
+                chart = multi_series_chart(
+                    market_items,
+                    width=max(40, min(terminal_width - 2, 100)),
+                    height=min(40, max(16, len(market_items) + 11)),
+                    title=title,
+                )
+                if chart:
+                    console.print(Text(chart), soft_wrap=True)
+            if reason != "heartbeat":
+                console.print(multi_series_table(market_items, int(event.get("horizon") or 0)))
+        elif reason == "initial" or verbose:
             console.print(forecast_table({"forecast": records}, limit=5))
             if event.get("history"):
-                timeline = termgraph_timeline(
-                    event["history"], records, title=str(event.get("target") or "price")
+                chart = line_chart(
+                    event["history"],
+                    records,
+                    width=max(50, getattr(console.size, "width", 100) - 20),
+                    height=15,
+                    title=str(event.get("target") or "forecast"),
                 )
-                if timeline:
-                    console.print(Text(timeline))
-                else:
-                    console.print(
-                        spark_panel(event["history"].get("values"), event.get("values"), width=56)
-                    )
+                if chart:
+                    console.print(Text(chart), soft_wrap=True)
         else:
             bits = []
             for record in records[:3]:

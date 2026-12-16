@@ -42,8 +42,8 @@ async def test_tui_run_forecast(tmp_path: Path, monkeypatch):
         summary = app.query_one("#forecast-summary", Static)
         assert "theta" in str(summary.content)
         assert "target=passengers" in str(summary.content)
-        bars = app.query_one("#bars", Static)
-        assert "▇" in str(bars.content)
+        chart = app.query_one("#chart", Static)
+        assert "Legend" in str(chart.content) or "history" in str(chart.content)
         active = app.query_one("#active-model", Static)
         assert "theta:latest" in str(active.content)
         assert "gen 0" not in str(active.content)
@@ -77,3 +77,61 @@ async def test_tui_train_button(tmp_path: Path, monkeypatch):
             if models.row_count:
                 break
         assert models.row_count >= 1
+
+
+def _live_event() -> dict:
+    history = {
+        "timestamps": [
+            "2026-12-13T00:00:00Z",
+            "2026-12-14T00:00:00Z",
+            "2026-12-15T00:00:00Z",
+        ],
+        "values": [0.20, 0.21, 0.22],
+    }
+    return {
+        "event": "forecast",
+        "reason": "initial",
+        "model": "theta:latest",
+        "target": "Ossoff",
+        "horizon": 2,
+        "generation": 0,
+        "market_items": [],
+        "history": history,
+        "forecast": [
+            {"timestamp": "2026-12-16T00:00:00Z", "value": 0.23},
+            {"timestamp": "2026-12-17T00:00:00Z", "value": 0.24},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_tui_live_chart_updates_both_panes(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source="", default_model="theta")
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        app._on_live_event(_live_event())
+        await pilot.pause(0.2)
+        live = str(app.query_one("#live-chart", Static).content)
+        forecast = str(app.query_one("#chart", Static).content)
+        assert "Legend" in live
+        assert live == forecast
+        assert app.live_event is not None
+
+
+@pytest.mark.asyncio
+async def test_tui_chart_resizes_with_terminal(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source=str(ROOT / "examples" / "airline.csv"), default_model="theta")
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        app._show_result(app.runtime.forecast("theta", str(ROOT / "examples" / "airline.csv")))
+        await pilot.pause(0.2)
+        chart = app.query_one("#chart", Static)
+        wide = chart.size.width
+        await pilot.resize_terminal(100, 32)
+        await pilot.pause(0.3)
+        assert chart.size.width < wide
+        assert str(chart.content)
+        # the chart must still fit the pane after re-rendering
+        assert chart.size.height >= 8

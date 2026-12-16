@@ -9,7 +9,7 @@ from typing import Any
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import Grid, Horizontal, Vertical
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
     DataTable,
@@ -25,7 +25,12 @@ from textual.widgets import (
 
 from . import catalog
 from .live import LiveOptions, LiveRunner
-from .render import human_number, metrics_line, spark_panel, termgraph_forecast, termgraph_timeline
+from .render import (
+    human_number,
+    line_chart,
+    metrics_line,
+    multi_series_chart,
+)
 from .runtime import Runtime
 
 
@@ -67,10 +72,12 @@ class TFAApp(App):
     Input:focus { border: tall #58a6ff; }
     Button { margin: 0 1; }
     #forecast-summary { height: auto; padding: 1 0; color: #8b949e; }
-    #chart { height: auto; padding: 1 0; }
-    #bars { height: auto; padding: 0 0 1 0; color: #8b949e; }
+    #forecast-scroll { height: 1fr; }
     DataTable { height: 1fr; }
-    #live-log { height: 1fr; border: round #30363d; }
+    #chart { height: 20; padding: 0; }
+    #live-chart { height: 18; padding: 0; }
+    #forecast-table { height: 14; }
+    #live-log { height: 12; border: round #30363d; }
     #catalog-filter { margin-bottom: 1; }
     TabbedContent { height: 1fr; }
     TabPane { padding: 1; }
@@ -92,6 +99,7 @@ class TFAApp(App):
         self.live_runner: LiveRunner | None = None
         self._catalog_models = []
         self._last_result: dict[str, Any] | None = None
+        self.live_event: dict[str, Any] | None = None
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -106,7 +114,7 @@ class TFAApp(App):
                     yield Button("pull", id="pull-selected", variant="primary")
                 yield Static("", id="status", classes="muted")
             with Vertical(id="main"), TabbedContent(initial="tab-forecast"):
-                with TabPane("Forecast", id="tab-forecast"):
+                with TabPane("Forecast", id="tab-forecast"), VerticalScroll(id="forecast-scroll"):
                     with Grid(classes="form"):
                         yield Input(placeholder="data: CSV / JSON / URL", id="source")
                         yield Input(placeholder="model (theta, auto, chronos-2…)", id="model")
@@ -116,9 +124,8 @@ class TFAApp(App):
                         yield Button("Run forecast", id="run", variant="primary")
                         yield Button("Train", id="train")
                     yield Static(id="forecast-summary")
-                    yield DataTable(id="forecast-table", zebra_stripes=True)
                     yield Static(id="chart")
-                    yield Static(id="bars")
+                    yield DataTable(id="forecast-table", zebra_stripes=True)
                 with TabPane("Live", id="tab-live"):
                     with Grid(classes="form"):
                         yield Input(placeholder="growing file or URL", id="live-source")
@@ -126,6 +133,7 @@ class TFAApp(App):
                     with Horizontal(classes="row"):
                         yield Button("Start live", id="live-start", variant="success")
                         yield Button("Stop", id="live-stop", variant="error")
+                    yield Static(id="live-chart")
                     yield RichLog(id="live-log", markup=True, wrap=True, highlight=True)
                 with TabPane("Catalog", id="tab-catalog"):
                     yield Input(placeholder="search models…", id="catalog-filter")
@@ -144,9 +152,22 @@ class TFAApp(App):
         self.query_one("#model", Input).value = self.default_model
         self.query_one("#horizon", Input).value = "12"
         self.query_one("#live-interval", Input).value = "2"
+        self._apply_layout()
         self._refresh_models()
         self._refresh_catalog()
         self.query_one("#source", Input).focus()
+
+    def _apply_layout(self) -> None:
+        """Size the chart and table panes to the terminal instead of guessing."""
+        available = max(18, self.size.height - 13)
+        table_height = max(8, min(18, int(available * 0.4)))
+        chart_height = max(8, available - table_height)
+        with contextlib.suppress(Exception):
+            self.query_one("#chart", Static).styles.height = chart_height
+            self.query_one("#forecast-table", DataTable).styles.height = table_height
+            live_height = max(8, self.size.height - 24)
+            self.query_one("#live-chart", Static).styles.height = live_height
+            self.query_one("#live-log", RichLog).styles.height = max(6, live_height - 6)
 
     # -- rendering ---------------------------------------------------------
     def _log(self, message: str | Text) -> None:
@@ -238,11 +259,10 @@ class TFAApp(App):
                 human_number(record.get("lower95")),
                 human_number(record.get("upper95")),
             )
-        history = (item.get("history") or {}).get("values")
-        self.query_one("#chart", Static).update(spark_panel(history, item.get("values"), width=64))
-        bars = termgraph_forecast(item.get("forecast") or [], width=52, limit=6)
-        self.query_one("#bars", Static).update(bars or "")
+        results = result.get("results") or [item]
+        self._render_result_chart(results)
         self.query_one("#model", Input).value = str(item.get("model"))
+
         self._set_active(str(item.get("model")), "forecast")
         self._log(
             Text(
@@ -251,6 +271,91 @@ class TFAApp(App):
             )
         )
         self._refresh_models()
+
+    def _chart_size(self, widget_id: str = "#chart") -> tuple[int, int]:
+        widget = self.query_one(widget_id, Static)
+        width = widget.size.width if widget.size.width > 4 else self.size.width - 52
+        height = widget.size.height if widget.size.height > 2 else 18
+        return max(40, width - 1), max(10, height)
+
+    def _fit_chart(self, render, width: int, height: int) -> str:
+        """Shrink the plot until its rendered text fits the pane."""
+        text = ""
+        for _ in range(5):
+            text = render(width, height)
+            lines = text.count("\n") + 1 if text else 0
+            if not lines or lines <= height + 2 or height <= 8:
+                return text
+            height -= max(1, lines - height - 2)
+        return text
+
+    def _render_result_chart(self, results: list[dict[str, Any]]) -> None:
+        item = results[0]
+        multi = len(results) > 1 and any(
+            (row.get("market") or {}).get("multi_series") for row in results
+        )
+        width, height = self._chart_size()
+        if multi:
+            title = str(
+                (item.get("market") or {}).get("event_title")
+                or (item.get("market") or {}).get("title")
+                or "probability forecast"
+            )
+            chart = self._fit_chart(
+                lambda w, h: multi_series_chart(results, width=w, height=h, title=title),
+                width,
+                height,
+            )
+        else:
+            chart = self._fit_chart(
+                lambda w, h: line_chart(
+                    item.get("history") or {},
+                    item.get("forecast") or [],
+                    width=w,
+                    height=h,
+                    title=str(item.get("target") or "forecast"),
+                ),
+                width,
+                height,
+            )
+        self.query_one("#chart", Static).update(chart or "")
+
+    def _render_live_chart(self, event: dict[str, Any]) -> None:
+        width, height = self._chart_size("#live-chart")
+        market_items = event.get("market_items") or []
+
+        def render(w: int, h: int) -> str:
+            if market_items:
+                return multi_series_chart(
+                    market_items,
+                    width=w,
+                    height=h,
+                    title=str(
+                        (event.get("market") or {}).get("event_title")
+                        or (event.get("market") or {}).get("title")
+                        or "probability forecast"
+                    ),
+                )
+            return line_chart(
+                event.get("history") or {},
+                event.get("forecast") or [],
+                width=w,
+                height=h,
+                title=str(event.get("target") or "forecast"),
+            )
+
+        chart = self._fit_chart(render, width, height)
+        for widget_id in ("#chart", "#live-chart"):
+            with contextlib.suppress(Exception):
+                self.query_one(widget_id, Static).update(chart or "")
+
+    def on_resize(self) -> None:
+        self._apply_layout()
+        if self.live_event is not None:
+            self._render_live_chart(self.live_event)
+        elif self._last_result is not None:
+            results = self._last_result.get("results") or [self._last_result]
+            self._render_result_chart(results)
 
     # -- events ------------------------------------------------------------
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -427,13 +532,8 @@ class TFAApp(App):
                 "live",
                 int(event.get("generation") or 0),
             )
-            history = event.get("history") or {}
-            timeline = termgraph_timeline(
-                history,
-                event.get("forecast") or [],
-                title=str(event.get("target") or "forecast"),
-            )
-            self.query_one("#bars", Static).update(timeline or "")
+            self.live_event = event
+            self._render_live_chart(event)
             reason = event.get("reason")
             if reason == "initial":
                 self._live_log(

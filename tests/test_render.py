@@ -75,7 +75,7 @@ def test_forecast_table_and_metrics():
     assert "no holdout metrics" in metrics_line({}).plain
 
 
-def test_print_forecast_with_bars_and_spark():
+def test_print_forecast_with_line_chart():
     result = {
         "model": "theta:latest",
         "target": "sales",
@@ -88,15 +88,116 @@ def test_print_forecast_with_bars_and_spark():
             {"timestamp": "2026-01-02", "value": 4.5},
         ],
         "values": [3.5, 4.5],
-        "history": {"values": [1, 2, 3]},
+        "history": {
+            "timestamps": ["2025-12-28", "2025-12-29", "2025-12-30"],
+            "values": [1.0, 2.0, 3.0],
+        },
         "metrics": {"mase": 0.3},
         "warnings": ["test warning"],
     }
     buffer = StringIO()
     console = Console(file=buffer, force_terminal=False, width=100)
-    print_forecast(console, result, chart="both")
+    print_forecast(console, result, chart="line")
     output = buffer.getvalue()
     assert "theta:latest" in output
     assert "history" in output
-    assert "▇" in output
+    assert "forecast" in output
     assert "test warning" in output
+    # termgraph bars remain available on request
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, width=100)
+    print_forecast(console, {**result, "history": {"values": [1, 2, 3]}}, chart="bars")
+    assert "▇" in buffer.getvalue()
+
+
+def test_line_chart_has_readable_time_axis():
+    from tfa.render import line_chart
+
+    history = {
+        "timestamps": [
+            "2026-12-13T16:30:00Z",
+            "2026-12-14T02:42:00Z",
+            "2026-12-15T09:18:00Z",
+            "2026-12-16T05:42:00Z",
+        ],
+        "values": [0.04, 0.09, 0.13, 0.11],
+    }
+    forecast = [{"timestamp": "2026-12-17T02:00:00Z", "value": 0.115}]
+    chart = line_chart(history, forecast, width=80, height=12, title="probability")
+    lines = chart.splitlines()
+    assert "Dec 13 16:30 → Dec 17 02:00" in lines[1]
+    # plotille's raw "13T16:30" day/time label must not leak into the axis
+    assert "T16:" not in chart
+    assert any("Dec" in line for line in lines)
+
+
+def test_multi_series_chart_plots_every_series():
+    from tfa.render import multi_series_chart
+
+    items = [
+        {
+            "target": name,
+            "history": {
+                "timestamps": [
+                    "2026-12-13T00:00:00Z",
+                    "2026-12-14T00:00:00Z",
+                    "2026-12-15T00:00:00Z",
+                ],
+                "values": [base, base + 0.01, base + 0.02],
+            },
+            "forecast": [{"timestamp": "2026-12-16T00:00:00Z", "value": base + 0.03}],
+        }
+        for name, base in (("Ossoff", 0.2), ("Newsom", 0.1))
+    ]
+    chart = multi_series_chart(items, width=80, height=14, title="nominees")
+    assert "nominees" in chart
+    assert "Ossoff" in chart
+    assert "Newsom" in chart
+    assert "Dec 13" in chart
+
+
+def test_line_chart_falls_back_to_step_axis_without_timestamps():
+    from tfa.render import line_chart
+
+    chart = line_chart(
+        {"timestamps": ["0", "1", "2", "3"], "values": [1.0, 2.0, 3.0, 4.0]},
+        [{"timestamp": "4", "value": 5.0}],
+        width=60,
+        height=10,
+    )
+    assert chart
+    assert "step 0 → 4" in chart
+    assert "(step)" in chart
+
+
+def test_multi_forecast_chart_modes():
+    from tfa.render import _print_multi_forecast
+
+    items = [
+        {
+            "model": "theta:latest",
+            "engine": "theta",
+            "target": name,
+            "freq": "D",
+            "horizon": 2,
+            "market": {"multi_series": True, "event_title": "test event"},
+            "history": {
+                "values": [0.1, 0.2, 0.3],
+                "timestamps": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            },
+            "forecast": [
+                {"timestamp": "2026-01-04", "value": 0.31},
+                {"timestamp": "2026-01-05", "value": 0.32},
+            ],
+            "values": [0.31, 0.32],
+        }
+        for name in ("Alice", "Bob")
+    ]
+    for mode in ("line", "bars", "spark", "both", "none"):
+        buffer = StringIO()
+        console = Console(file=buffer, force_terminal=False, width=100)
+        _print_multi_forecast(console, items, chart=mode, chart_width=60)
+        output = buffer.getvalue()
+        assert "test event" in output
+        assert "Alice" in output
+        assert "Bob" in output

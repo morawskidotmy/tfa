@@ -156,6 +156,11 @@ def test_live_explicit_target_overrides_market_leader(runtime):
     LiveRunner(runtime, options).run(events.append)
     initial = next(event for event in events if event.get("reason") == "initial")
     assert initial["target"] == "Alexandria Ocasio-Cortez"
+    # every candidate is charted, not just the target the engine scores
+    items = initial["market_items"]
+    assert [item["target"] for item in items] == list(frame.columns)
+    assert all(item["forecast"] for item in items)
+    assert all(0.0 <= item["values"][-1] <= 1.0 for item in items)
 
 
 def test_live_runner_feedback_training_and_persistence(runtime, tmp_path: Path):

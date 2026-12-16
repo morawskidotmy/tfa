@@ -53,6 +53,13 @@ class LiveOptions:
     duration: float = 0.0
     history: int = 64
     train_timeout: float = 120.0
+    market_candidates: int | str | None = None
+    market_series: str | None = None
+    market_limit: int | None = None
+    market_start: Any = None
+    market_end: Any = None
+    market_interval: str | int | None = None
+    market_outcome: str | None = None
 
 
 class FeedbackTracker:
@@ -255,6 +262,9 @@ class LiveRunner:
         self._callback: Callback | None = None
         self._events = 0
         self._file_stamp: tuple[float, int] | None = None
+        self._market_targets: list[str] = []
+        self._market_engine = None
+        self._last_market_items: list[dict[str, Any]] = []
 
     # -- helpers -----------------------------------------------------------
     def _emit(self, event: Event) -> None:
@@ -297,7 +307,61 @@ class LiveRunner:
             fill=self.options.fill,
             freq=self.options.freq,
             time_column=self.options.time_column,
+            market_series=self.options.market_series,
+            market_limit=self.options.market_limit,
+            market_start=self.options.market_start,
+            market_end=self.options.market_end,
+            market_interval=self.options.market_interval,
+            market_outcome=self.options.market_outcome,
+            market_candidates=self.options.market_candidates,
         )
+
+    def _market_forecasts(self) -> list[dict[str, Any]]:
+        """Forecast every charted candidate so live mode never shows one person."""
+        if not self._market_targets or self._series is None:
+            return []
+        series = self._series
+        with self._state_lock:
+            engine = self._market_engine
+        if engine is None:
+            engine = self.runtime._fresh_engine(self._manifest, None)
+            if self._is_adapter:
+                engine.params["horizon"] = max(
+                    self._horizon, int(engine.params.get("horizon") or 0)
+                )
+                if series.freq:
+                    engine.params["freq"] = series.freq
+            with self._state_lock:
+                self._market_engine = engine
+        items: list[dict[str, Any]] = []
+        for target in self._market_targets:
+            try:
+                values = series.values(target)
+                engine.fit(values)
+                forecast = engine.predict(self._horizon)
+            except Exception:  # noqa: BLE001 - one bad column must not stop the chart
+                continue
+            mean = np.clip(np.asarray(forecast.mean, float), 0.0, 1.0)
+            future = series.future_index(self._horizon)
+            records = [
+                {
+                    "timestamp": _timestamp(future[i]) if i < len(future) else i + 1,
+                    "value": _round(mean[i]),
+                }
+                for i in range(self._horizon)
+            ]
+            latest = float(values[-1])
+            items.append(
+                {
+                    "target": target,
+                    "history": self.runtime._history(series, target, limit=self.options.history),
+                    "forecast": records,
+                    "values": [record["value"] for record in records],
+                    "latest": _round(latest),
+                    "delta": _round(records[-1]["value"] - latest) if records else 0.0,
+                }
+            )
+        return items
 
     def _make_forecast(
         self,
@@ -339,6 +403,14 @@ class LiveRunner:
             )
         self._tracker.register(future, forecast, records)
         history = self.runtime._history(series, self._target, limit=self.options.history)
+        market_items: list[dict[str, Any]] = []
+        if self._market_targets:
+            if reason == "heartbeat" and self._last_market_items:
+                market_items = self._last_market_items
+            else:
+                market_items = self._market_forecasts()
+                self._last_market_items = market_items
+        market = (series.meta or {}).get("market") or {}
         return {
             "event": "forecast",
             "model": self._ref,
@@ -359,6 +431,8 @@ class LiveRunner:
             "history": history,
             "metrics": self._tracker.metrics(),
             "data": series.summary(),
+            "market": market if market else None,
+            "market_items": market_items,
             "timestamp": now_iso(),
         }
 
@@ -525,6 +599,12 @@ class LiveRunner:
             else:
                 engine.absorb(y)
             self._engine = engine
+            if market_meta.get("multi_series"):
+                targets = list(series.targets)
+                limit = self.options.market_candidates
+                if isinstance(limit, int):
+                    targets = targets[: max(1, limit)]
+                self._market_targets = targets
             self._signature = _signature(series.frame)
             self._tracker.initialize(series.frame, self._target)
             if self.options.save and self.options.fit_initial:

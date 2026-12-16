@@ -27,7 +27,7 @@ $ tfa run auto --data examples/retail_daily.csv --horizon 14 --chart spark
 ```
 
 > [!NOTE]
-> Everything runs locally. The native forecasting engines need only `numpy`, `pandas` and `scipy`; the CLI and TUI add `rich`, `textual` and [`termgraph`](https://github.com/mkaz/termgraph). Foundation models and deep-learning libraries are optional extras.
+> Everything runs locally. The native forecasting engines need only `numpy`, `pandas` and `scipy`; the CLI and TUI add `rich`, `textual`, [`termgraph`](https://github.com/mkaz/termgraph) and [`plotille`](https://github.com/tammoippen/plotille). Foundation models and deep-learning libraries are optional extras.
 
 ## Highlights
 
@@ -36,7 +36,7 @@ $ tfa run auto --data examples/retail_daily.csv --horizon 14 --chart spark
 - **Automatic data parsing** — CSV, TSV, JSON, JSONL, Parquet, Excel, URLs and inline text; detects timestamps, targets, frequency and gaps.
 - **Live feedback loop** — score earlier forecasts against new actuals, emit the next forecast immediately, then refit or fine-tune in a background thread and hot-swap the engine.
 - **One API for everything** — the CLI, TUI, HTTP daemon and Python client share the same runtime.
-- **Terminal-native charts** — Unicode sparklines plus [`termgraph`](https://github.com/mkaz/termgraph) bars (`--chart bars|both`) in the CLI, and both in the TUI.
+- **Terminal-native charts** — braille line charts with a readable time axis (default), Unicode sparklines and [`termgraph`](https://github.com/mkaz/termgraph) bars (`--chart bars|both|spark|none`) in the CLI, and adaptive charts in the TUI.
 - **No schema code** — point at a file and forecast.
 
 ## Install
@@ -177,7 +177,7 @@ Supported URL forms:
 
 What you get:
 
-- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. A single market URL forecasts that contract. An event URL (including nested pages like `/markets/<series>/<slug>/<event-ticker>`) returns the three highest-implied-probability active contracts as separate candidate price series, so `tfa run` draws one historical timeline per candidate. Live mode defaults to the current leader; `--target` selects a different candidate. Series URLs still select the most-liquid open contract. If candlesticks are empty, recent trades are used as a fallback.
+- **Kalshi** — YES price candlesticks as `price` in `[0, 1]`, plus `volume`, `open_interest`, `yes_bid` and `yes_ask` when the API provides them. A single market URL forecasts that contract. An event URL (including nested pages like `/markets/<series>/<slug>/<event-ticker>`) returns the highest-implied-probability active contracts as separate candidate price series (three by default, `--market-candidates N` to change), so `tfa run` draws one timeline per candidate. Live mode defaults to the current leader; `--target` selects a different candidate. Series URLs still select the most-liquid open contract. If candlesticks are empty, recent trades are used as a fallback; contracts with neither are skipped with a `note:` instead of failing the whole event.
 - **Kalshi perps** — `/perps/<ticker>` pages (and `/margin/markets/...` API URLs) resolve through the read-only margin/perps API. Perps have no expiry, so event/series tickers are omitted. `price` is **USD per contract**, not a probability, plus `volume`, `open_interest`, `bid` and `ask`; metadata labels `market_type: perpetual`, the underlying ticker, contract size and the current mark price. `/markets/<ticker>` and `/events/<ticker>` links for a perps ticker fall back to the same API.
 - **Polymarket** — YES token price history from the data-api as `price` in `[0, 1]`. Public price history has no per-point volume, so Gamma's aggregate `volume`/`liquidity` are reported in the metadata instead.
 - A pandas `DatetimeIndex` (UTC) with numeric columns; `price` is the default target. `--target volume` (Kalshi) or `--target open_interest` selects another column.
@@ -191,11 +191,15 @@ uv run tfa data 'https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc'
 # Perps pages work the same way; price is USD per contract.
 uv run tfa data 'https://kalshi.com/perps/kxgoldperp'
 
-# A Kalshi event URL shows the 3 most-traded active candidate markets as
+# A Kalshi event URL shows the most-traded active candidate markets as
 # separate price histories, with one timeline graph per candidate.
 uv run tfa run auto \
   --data 'https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28' \
   --horizon 12
+
+# Ask for five candidates instead of the default three.
+uv run tfa run auto --data 'https://kalshi.com/events/<event-ticker>' \
+  --market-candidates 5 --horizon 12
 
 # Forecast a market probability directly.
 uv run tfa run theta --data 'https://polymarket.com/event/<event-slug>' --horizon 12
@@ -221,6 +225,14 @@ series = load_data(
     market_start="2026-01-01",
 )
 print(series.frame.tail())
+
+# Event URLs keep the three most likely contracts by default.
+event = load_data("https://kalshi.com/events/<event-ticker>")
+print(event.targets)
+
+# Ask for every active contract, or for a specific count.
+every = load_data("https://kalshi.com/events/<event-ticker>", market_candidates="all")
+five = load_data("https://kalshi.com/events/<event-ticker>", market_candidates=5)
 ```
 
 Auth and rate limits:
@@ -370,6 +382,14 @@ tfa live theta --source live.csv --interval 5 --horizon 12
 - Predictions emitted during training are scored when their timestamps arrive, so the reported live metrics remain honest.
 - `--retrain-interval 30` debounces training on fast sources; `--no-retrain` disables training; `--no-save` leaves the store untouched; `--no-fit-initial` reuses stored weights; `--duration` and `--max-updates` bound a run.
 - `--emit always` also emits forecast events when the file has not changed.
+- For market sources the CLI charts **every** candidate on each forecast, not just the one the active engine scores: event title, shared probability axis and one line per contract. `--market-candidates N` controls how many contracts are tracked, so a live event view never collapses to a single person.
+
+```bash
+# Live probability chart for a nominee event, re-fetched every 30 seconds.
+uv run tfa live theta \
+  --source 'https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28' \
+  --market-candidates 4 --interval 30
+```
 
 Run the included feed in one terminal and the loop in another:
 
@@ -384,7 +404,7 @@ uv run tfa live auto --source examples/live.csv --interval 2
 ## CLI reference
 
 ```text
-tfa run MODEL        forecast (auto-pull; --no-fit, --no-eval, --save, --chart spark|bars|both|none)
+tfa run MODEL        forecast (auto-pull; --no-fit, --no-eval, --save, --chart line|bars|both|spark|none)
 tfa train MODEL      fit or fine-tune and persist (--holdout, --epochs, --lr, --finetune, --no-save)
 tfa live MODEL       live loop (--interval, --retrain-interval, --no-retrain, --duration, --max-updates)
 tfa create NAME -f   build a model from a Modelfile (--no-train, --force)
@@ -401,7 +421,7 @@ tfa tui              terminal UI (-d, -m)
 tfa version
 ```
 
-Global options: `-H/--host` to send commands to a running daemon instead of running in-process (`TFA_HOST` does the same via the environment). `TFA_HOME` relocates the store. Most data-producing commands accept `--json`; data flags are `-d/--data`, `-t/--target`, `-n/--horizon`, `--freq`, `--time-column`, `--fill` and repeatable `--param KEY=VALUE`. Kalshi/Polymarket URLs also accept `--market-series`, `--market-limit`, `--market-start`, `--market-end`, `--market-interval` and `--market-outcome`.
+Global options: `-H/--host` to send commands to a running daemon instead of running in-process (`TFA_HOST` does the same via the environment). `TFA_HOME` relocates the store. Most data-producing commands accept `--json`; data flags are `-d/--data`, `-t/--target`, `-n/--horizon`, `--freq`, `--time-column`, `--fill` and repeatable `--param KEY=VALUE`. Kalshi/Polymarket URLs also accept `--market-series`, `--market-limit`, `--market-start`, `--market-end`, `--market-interval`, `--market-outcome` and `--market-candidates`.
 
 ## HTTP API
 
@@ -451,8 +471,8 @@ tfa tui --data examples/retail_daily.csv --model auto
 ```
 
 - **Models** sidebar: select a local model, pull a catalog entry, refresh.
-- **Forecast** tab: data source, model, target and horizon; one-key run; interval table, sparkline and termgraph bars.
-- **Live** tab: start and stop the feedback loop with a streaming log of feedback, forecasts and background training.
+- **Forecast** tab: data source, model, target and horizon; one-key run; an adaptive braille chart (line + forecast tail) above the interval table. The chart re-renders when the terminal is resized.
+- **Live** tab: start and stop the feedback loop; a live chart of the current forecast (or all market candidates) plus a streaming log of feedback, forecasts and background training.
 - **Catalog** tab: search all entries by name, family or backend and pull one.
 - **Log** tab: errors and diagnostics.
 

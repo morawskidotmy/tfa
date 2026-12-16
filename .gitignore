@@ -9,3 +9,6 @@ build/
 .coverage
 htmlcov/
 examples/live.csv
+
+# sandbox marker symlink
+FIREJAIL.md

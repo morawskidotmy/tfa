@@ -70,6 +70,7 @@ POLYMARKET_HOSTS = {
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_RETRIES = 2
 DEFAULT_LIMIT = 1000
+DEFAULT_CANDIDATES = 3
 MAX_LIMIT = 5000
 MAX_PAGES = 5
 PAGE_LIMIT = 200
@@ -1312,17 +1313,30 @@ def _fetch_kalshi_event_candidates(
     interval: str | int | None,
     timeout: float,
     retries: int,
-    count: int = 3,
+    count: int | None = None,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
-    """Fetch independent YES-price histories for the most-traded event contracts."""
+    """Fetch independent YES-price histories for every active event contract.
+
+    ``count`` limits the result (``None`` keeps every active contract); the
+    returned contracts are ordered by current implied probability.
+    """
     if not event_market.event_ticker:
         raise MarketError("Kalshi event URL did not resolve to an event ticker")
-    candidates = _kalshi_markets(
-        event=event_market.event_ticker,
-        status="open",
-        timeout=timeout,
-        retries=retries,
-    )
+    try:
+        event_obj, candidates = _kalshi_event(
+            event_market.event_ticker, timeout=timeout, retries=retries
+        )
+    except MarketNotFoundError:
+        event_obj, candidates = {}, []
+    if not candidates:
+        candidates = _kalshi_markets(
+            event=event_market.event_ticker,
+            status="open",
+            timeout=timeout,
+            retries=retries,
+        )
+    if isinstance(event_obj, dict) and event_obj.get("title"):
+        event_market.meta["event_title"] = str(event_obj["title"])
     candidates = [row for row in candidates if _market_active(row) and row.get("ticker")]
     if not candidates and event_market.market_ticker and event_market.series_ticker:
         candidates = [
@@ -1336,39 +1350,52 @@ def _fetch_kalshi_event_candidates(
                 "status": event_market.status or "active",
             }
         ]
-    candidates = sorted(candidates, key=_market_probability_rank, reverse=True)[:count]
+    candidates = sorted(candidates, key=_market_probability_rank, reverse=True)
     if not candidates:
         raise MarketError(f"Kalshi event {event_market.event_ticker!r} has no active markets")
 
+    wanted = None if count is None else max(1, count)
+    # A candidate can be listed, active and still have no candlestick history
+    # (brand new or never traded). Try a few extra contracts so the chart still
+    # gets ``count`` usable series instead of failing on the first empty one.
+    attempts = candidates if wanted is None else candidates[: max(wanted * 3, wanted + 2)]
+
     columns: dict[str, pd.Series] = {}
     selected: list[dict[str, Any]] = []
-    for row in candidates:
+    skipped: list[dict[str, Any]] = []
+    for row in attempts:
+        if wanted is not None and len(columns) >= wanted:
+            break
         ticker = str(row["ticker"]).strip().upper()
         candidate = _candidate_label(row)
         label = candidate
         if label in columns:
             label = f"{candidate} ({ticker.rsplit('-', 1)[-1]})"
-        child = _resolve_kalshi(
-            MarketRef(
-                provider="kalshi",
-                url=event_market.url,
-                kind="market",
-                market=ticker,
-                event=event_market.event_ticker,
-                series=event_market.series_ticker,
-            ),
-            timeout=timeout,
-            retries=retries,
-        )
-        history = _fetch_kalshi(
-            child,
-            limit=limit,
-            start=start,
-            end=end,
-            interval=interval,
-            timeout=timeout,
-            retries=retries,
-        )
+        try:
+            child = _resolve_kalshi(
+                MarketRef(
+                    provider="kalshi",
+                    url=event_market.url,
+                    kind="market",
+                    market=ticker,
+                    event=event_market.event_ticker,
+                    series=event_market.series_ticker,
+                ),
+                timeout=timeout,
+                retries=retries,
+            )
+            history = _fetch_kalshi(
+                child,
+                limit=limit,
+                start=start,
+                end=end,
+                interval=interval,
+                timeout=timeout,
+                retries=retries,
+            )
+        except MarketError as exc:
+            skipped.append({"ticker": ticker, "candidate": candidate, "reason": str(exc)})
+            continue
         columns[label] = history["price"].rename(label)
         selected.append(
             {
@@ -1380,6 +1407,11 @@ def _fetch_kalshi_event_candidates(
                 "points": int(len(history)),
             }
         )
+    if not columns:
+        detail = skipped[0]["reason"] if skipped else "no active market had a price history"
+        raise MarketError(
+            f"Kalshi event {event_market.event_ticker!r} has no usable candidate history. {detail}"
+        )
     frame = pd.concat(columns.values(), axis=1, join="outer").sort_index()
     frame = frame.dropna(how="all")
     frame.index.name = "timestamp"
@@ -1389,6 +1421,7 @@ def _fetch_kalshi_event_candidates(
             "series_kind": "candidate_probability",
             "candidate_markets": selected,
             "candidate_count": len(selected),
+            "skipped_candidates": skipped,
         }
     )
     return frame, selected
@@ -1903,6 +1936,7 @@ def fetch(
     end: Any = None,
     interval: str | int | None = "auto",
     outcome: str | None = None,
+    candidates: int | str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
 ) -> MarketSeries:
@@ -1912,6 +1946,9 @@ def fetch(
     ``open_interest``); the frame still keeps every available numeric column.
     ``limit`` is the maximum number of most-recent points returned (capped at
     5000).  ``interval`` accepts ``auto``, ``1m``, ``1h`` or ``1d``.
+    For Kalshi event URLs, ``candidates`` limits how many active contracts are
+    returned.  The default is three; pass an integer for a specific count or
+    ``"all"`` to keep every active contract.
     """
     series = str(series or "price").strip().lower()
     if series not in {"price", "volume", "open_interest"}:
@@ -1919,6 +1956,11 @@ def fetch(
             f"unsupported market series {series!r}; use price, volume or open_interest"
         )
     limit = max(1, min(int(limit), MAX_LIMIT))
+    count: int | None
+    if isinstance(candidates, str) and candidates.strip().lower() in {"all", "every", "*"}:
+        count = None
+    else:
+        count = DEFAULT_CANDIDATES if candidates is None else max(1, int(candidates))
     market = resolve(source, outcome=outcome, timeout=timeout, retries=retries)
     if (
         market.provider == "kalshi"
@@ -1935,6 +1977,7 @@ def fetch(
             interval=interval,
             timeout=timeout,
             retries=retries,
+            count=count,
         )
         market.meta["candidate_markets"] = selected
         market.meta["multi_series"] = True

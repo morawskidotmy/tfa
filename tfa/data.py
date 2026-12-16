@@ -65,6 +65,7 @@ MARKET_OPTION_KEYS = (
     "end",
     "interval",
     "outcome",
+    "candidates",
     "timeout",
     "retries",
 )
@@ -679,11 +680,6 @@ def _normalize(
                         "market price is effectively resolved (near 0 or 1); forecasts are "
                         "not informative"
                     )
-                if high - low < 0.002 or last <= 0.001 or last >= 0.999:
-                    warnings.append(
-                        "market price is effectively resolved (near 0 or 1); forecasts are "
-                        "not informative"
-                    )
                 if "up or down" in title.lower() or (
                     normalized in {"1min", "5min", "15min"} and len(values) < 500
                 ):
@@ -691,6 +687,10 @@ def _normalize(
                         "this is a short-horizon binary probability market, not the underlying "
                         "asset price"
                     )
+        skipped = market_meta.get("skipped_candidates") or []
+        if skipped:
+            names = ", ".join(str(row.get("candidate") or row.get("ticker")) for row in skipped)
+            warnings.append(f"skipped contracts without price history: {names}")
     return SeriesData(
         frame=values,
         targets=targets,
@@ -720,6 +720,7 @@ def load_data(
     market_end: Any = None,
     market_interval: str | int | None = None,
     market_outcome: str | None = None,
+    market_candidates: int | str | None = None,
     market_timeout: float | None = None,
     market_retries: int | None = None,
 ) -> SeriesData:
@@ -754,6 +755,7 @@ def load_data(
         "end": market_end,
         "interval": market_interval,
         "outcome": market_outcome,
+        "candidates": market_candidates,
         "timeout": market_timeout,
         "retries": market_retries,
     }
