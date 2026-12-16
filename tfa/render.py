@@ -190,7 +190,8 @@ def _time_axis(points: list[tuple[Any, float]]) -> tuple[bool, str]:
             return False, ""
         return False, f"step {min(xs):g} → {max(xs):g}"
     start, end = min(stamps), max(stamps)
-    return True, f"{start.strftime('%b %d %H:%M')} → {end.strftime('%b %d %H:%M')}"
+    fmt = "%b %d %Y" if (end - start).days > 300 else "%b %d %H:%M"
+    return True, f"{start.strftime(fmt)} → {end.strftime(fmt)}"
 
 
 def _register_time_ticks(figure) -> None:
@@ -208,6 +209,8 @@ def _register_time_ticks(figure) -> None:
             key = (value.year, value.month, value.day)
             text = value.strftime("%b %d") if key not in seen else ""
             seen.add(key)
+        elif days > 300:
+            text = value.strftime("%b %Y") if chars < 10 else value.strftime("%Y-%m-%d")
         else:
             text = value.strftime("%b %d") if chars < 10 else value.strftime("%Y-%m-%d")
         return text.ljust(chars) if left else text.rjust(chars)

@@ -217,3 +217,26 @@ def test_multi_forecast_chart_modes():
         assert "test event" in output
         assert "Alice" in output
         assert "Bob" in output
+
+
+def test_line_chart_labels_multi_year_spans_with_years():
+    from tfa.render import line_chart
+
+    chart = line_chart(
+        {
+            "timestamps": [
+                "1949-01-01",
+                "1950-01-01",
+                "1951-01-01",
+                "1952-01-01",
+                "1953-01-01",
+                "1954-01-01",
+            ],
+            "values": [100.0, 120.0, 140.0, 160.0, 180.0, 200.0],
+        },
+        [],
+        width=80,
+        height=10,
+    )
+    assert "Jan 01 1949 → Jan 01 1954" in chart.splitlines()[0]
+    assert "1949" in chart
