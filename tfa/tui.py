@@ -25,7 +25,7 @@ from textual.widgets import (
 
 from . import catalog
 from .live import LiveOptions, LiveRunner
-from .render import human_number, metrics_line, spark_panel, termgraph_forecast
+from .render import human_number, metrics_line, spark_panel, termgraph_forecast, termgraph_timeline
 from .runtime import Runtime
 
 
@@ -427,6 +427,13 @@ class TFAApp(App):
                 "live",
                 int(event.get("generation") or 0),
             )
+            history = event.get("history") or {}
+            timeline = termgraph_timeline(
+                history,
+                event.get("forecast") or [],
+                title=str(event.get("target") or "forecast"),
+            )
+            self.query_one("#bars", Static).update(timeline or "")
             reason = event.get("reason")
             if reason == "initial":
                 self._live_log(

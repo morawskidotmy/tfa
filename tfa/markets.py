@@ -1263,6 +1263,31 @@ def _fetch_kalshi(
     return frame.tail(max_points)
 
 
+def _market_probability(market: dict[str, Any]) -> float | None:
+    """Best current YES probability exposed by the market summary."""
+    for key in ("last_price_dollars", "last_price", "yes_bid_dollars", "yes_bid"):
+        value = _price_to_prob(market.get(key))
+        if value is not None:
+            if key in {"yes_bid_dollars", "yes_bid"}:
+                ask = _price_to_prob(market.get("yes_ask_dollars") or market.get("yes_ask"))
+                if ask is not None:
+                    return (value + ask) / 2.0
+            return value
+    return None
+
+
+def _market_probability_rank(market: dict[str, Any]) -> tuple[int, float, float, float, float]:
+    probability = _market_probability(market)
+    active, volume, liquidity = _market_rank(market)
+    return (
+        active,
+        1.0 if probability is not None else 0.0,
+        probability if probability is not None else -1.0,
+        volume,
+        liquidity,
+    )
+
+
 def _candidate_label(market: dict[str, Any]) -> str:
     strike = market.get("custom_strike")
     if isinstance(strike, dict):
@@ -1311,7 +1336,7 @@ def _fetch_kalshi_event_candidates(
                 "status": event_market.status or "active",
             }
         ]
-    candidates = sorted(candidates, key=_market_rank, reverse=True)[:count]
+    candidates = sorted(candidates, key=_market_probability_rank, reverse=True)[:count]
     if not candidates:
         raise MarketError(f"Kalshi event {event_market.event_ticker!r} has no active markets")
 
@@ -1351,6 +1376,7 @@ def _fetch_kalshi_event_candidates(
                 "candidate": candidate,
                 "volume": child.volume,
                 "open_interest": child.open_interest,
+                "implied_probability": _market_probability(row),
                 "points": int(len(history)),
             }
         )

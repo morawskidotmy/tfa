@@ -395,9 +395,15 @@ def live_event(console: Console, event: dict[str, Any], *, verbose: bool = False
         if reason == "initial" or verbose:
             console.print(forecast_table({"forecast": records}, limit=5))
             if event.get("history"):
-                console.print(
-                    spark_panel(event["history"].get("values"), event.get("values"), width=56)
+                timeline = termgraph_timeline(
+                    event["history"], records, title=str(event.get("target") or "price")
                 )
+                if timeline:
+                    console.print(Text(timeline))
+                else:
+                    console.print(
+                        spark_panel(event["history"].get("values"), event.get("values"), width=56)
+                    )
         else:
             bits = []
             for record in records[:3]:

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tfa.data import DataError
+from tfa.data import DataError, SeriesData
 from tfa.live import FeedbackTracker, LiveOptions, LiveRunner
 from tfa.models.base import Forecast
 
@@ -84,6 +84,78 @@ def _append_rows(path: Path, count: int, delay: float = 0.25) -> threading.Threa
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     return thread
+
+
+def test_live_market_selects_highest_current_probability(runtime, tmp_path: Path):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+                "candidate_count": 3,
+            }
+        },
+    )
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        interval=0.05,
+        horizon=2,
+        retrain=False,
+        save=False,
+        duration=0.15,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "Jon Ossoff"
+    assert initial["history"]["values"][-1] == pytest.approx(0.23)
+
+
+def test_live_explicit_target_overrides_market_leader(runtime):
+    index = pd.date_range("2026-01-01", periods=8, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.2, 0.01, 8),
+            "Jon Ossoff": np.linspace(0.1, 0.25, 8),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={"market": {"multi_series": True, "series_kind": "candidate_probability"}},
+    )
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        target="Alexandria Ocasio-Cortez",
+        interval=0.05,
+        horizon=2,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "Alexandria Ocasio-Cortez"
 
 
 def test_live_runner_feedback_training_and_persistence(runtime, tmp_path: Path):

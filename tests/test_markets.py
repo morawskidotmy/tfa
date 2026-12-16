@@ -76,6 +76,7 @@ KALSHI_CANDIDATE_EVENT = {
                 "series_ticker": "KXPRESNOMD",
                 "custom_strike": {"Candidate": "Alexandria Ocasio-Cortez"},
                 "yes_sub_title": "Alexandria Ocasio-Cortez",
+                "last_price_dollars": "0.0080",
                 "volume_fp": "16514288.62",
                 "open_interest_fp": "6700980.78",
                 "status": "active",
@@ -86,6 +87,7 @@ KALSHI_CANDIDATE_EVENT = {
                 "series_ticker": "KXPRESNOMD",
                 "custom_strike": {"Candidate": "Jon Ossoff"},
                 "yes_sub_title": "Jon Ossoff",
+                "last_price_dollars": "0.2300",
                 "volume_fp": "14941645.17",
                 "open_interest_fp": "6772099.72",
                 "status": "active",
@@ -96,8 +98,20 @@ KALSHI_CANDIDATE_EVENT = {
                 "series_ticker": "KXPRESNOMD",
                 "custom_strike": {"Candidate": "Gavin Newsom"},
                 "yes_sub_title": "Gavin Newsom",
+                "last_price_dollars": "0.1200",
                 "volume_fp": "14123904.57",
                 "open_interest_fp": "6640773.61",
+                "status": "active",
+            },
+            {
+                "ticker": "KXPRESNOMD-28-PB",
+                "event_ticker": "KXPRESNOMD-28",
+                "series_ticker": "KXPRESNOMD",
+                "custom_strike": {"Candidate": "Pete Buttigieg"},
+                "yes_sub_title": "Pete Buttigieg",
+                "last_price_dollars": "0.0810",
+                "volume_fp": "9406264.80",
+                "open_interest_fp": "6283181.87",
                 "status": "active",
             },
             {
@@ -105,6 +119,7 @@ KALSHI_CANDIDATE_EVENT = {
                 "event_ticker": "KXPRESNOMD-28",
                 "series_ticker": "KXPRESNOMD",
                 "custom_strike": {"Candidate": "Closed Candidate"},
+                "last_price_dollars": "0.9990",
                 "volume_fp": "999999999.00",
                 "status": "closed",
             },
@@ -1088,30 +1103,23 @@ def test_kalshi_candidate_event_url_returns_three_price_histories(monkeypatch):
     recorder = install_http(monkeypatch, kalshi_handler)
     result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20)
     assert result.target == "all"
-    assert list(result.frame.columns) == [
-        "Alexandria Ocasio-Cortez",
-        "Jon Ossoff",
-        "Gavin Newsom",
-    ]
+    assert list(result.frame.columns) == ["Jon Ossoff", "Gavin Newsom", "Pete Buttigieg"]
     assert result.frame.shape == (4, 3)
     assert result.meta["multi_series"] is True
     assert result.meta["candidate_count"] == 3
     assert [row["ticker"] for row in result.meta["candidate_markets"]] == [
-        "KXPRESNOMD-28-AOC",
         "KXPRESNOMD-28-JOSS",
         "KXPRESNOMD-28-GN",
+        "KXPRESNOMD-28-PB",
     ]
+    assert result.meta["candidate_markets"][0]["implied_probability"] == pytest.approx(0.23)
     assert len([call for call in recorder.calls if call[0].endswith("/candlesticks")]) == 3
 
 
 def test_data_load_candidate_event_auto_selects_all_three(monkeypatch):
     install_http(monkeypatch, kalshi_handler)
     series = load_data(KALSHI_CANDIDATE_EVENT_URL)
-    assert series.targets == [
-        "Alexandria Ocasio-Cortez",
-        "Jon Ossoff",
-        "Gavin Newsom",
-    ]
+    assert series.targets == ["Jon Ossoff", "Gavin Newsom", "Pete Buttigieg"]
     assert series.frame.shape == (4, 3)
     assert series.meta["market"]["multi_series"] is True
 

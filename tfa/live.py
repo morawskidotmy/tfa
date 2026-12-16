@@ -492,7 +492,18 @@ class LiveRunner:
             self._manifest = manifest
             self._is_adapter = manifest.get("backend", "builtin") != "builtin"
             explicit_target = bool(self.options.target)
-            self._target = self.options.target or manifest.get("target") or series.targets[0]
+            market_meta = (series.meta or {}).get("market", {})
+            if explicit_target:
+                self._target = str(self.options.target)
+            elif market_meta.get("multi_series"):
+                current = {
+                    target: float(series.frame[target].dropna().iloc[-1])
+                    for target in series.targets
+                    if series.frame[target].notna().any()
+                }
+                self._target = max(current, key=current.get) if current else series.targets[0]
+            else:
+                self._target = str(manifest.get("target") or series.targets[0])
             if "," in str(self._target):
                 self._target = str(self._target).split(",")[0].strip()
             if self._target not in series.frame.columns:
