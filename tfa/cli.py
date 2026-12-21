@@ -141,9 +141,14 @@ def _market_options(args: argparse.Namespace) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value is not None}
 
 
-def _market_source(source: Any, args: argparse.Namespace) -> Any:
-    """Wrap a Kalshi/Polymarket URL with optional market flags for load_data."""
-    options = _market_options(args)
+def _wrap_market(
+    source: Any,
+    args: argparse.Namespace,
+    persisted: dict[str, Any] | None = None,
+) -> Any:
+    """Merge persisted and CLI market options into a Kalshi/Polymarket URL."""
+    options = dict(persisted or {})
+    options.update(_market_options(args))
     if not options:
         return source
     if not isinstance(source, str) or not markets.is_market_url(source):
@@ -151,7 +156,27 @@ def _market_source(source: Any, args: argparse.Namespace) -> Any:
     return {"source": source, **options}
 
 
+def _market_source(source: Any, args: argparse.Namespace) -> Any:
+    """Wrap a Kalshi/Polymarket URL with optional market flags for load_data."""
+    return _wrap_market(source, args)
+
+
+def _market_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    mapping = {
+        "series": "market_series",
+        "limit": "market_limit",
+        "start": "market_start",
+        "end": "market_end",
+        "interval": "market_interval",
+        "outcome": "market_outcome",
+        "candidates": "market_candidates",
+    }
+    return {mapping[key]: value for key, value in _market_options(args).items()}
+
+
 def _client_data(source: Any, args: argparse.Namespace) -> Any:
+    if source is None:
+        return None
     wrapped = _market_source(source, args)
     return {"data": wrapped} if wrapped is not source else source
 
@@ -223,7 +248,9 @@ def _fmt_params(value: Any) -> str:
     return f"{number:.0f}"
 
 
-def _source_from_manifest(runtime: Runtime, model: str) -> tuple[str, dict[str, Any]]:
+def _source_from_manifest(
+    runtime: Runtime, model: str
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
     manifest, _ = runtime.resolve(model)
     data = manifest.get("data") or {}
     source = data.get("source")
@@ -236,7 +263,12 @@ def _source_from_manifest(runtime: Runtime, model: str) -> tuple[str, dict[str, 
         "freq": data.get("freq") or manifest.get("freq"),
         "time_column": data.get("time_column") or manifest.get("time_column"),
     }
-    return source, {key: value for key, value in defaults.items() if value is not None}
+    market_options = dict(data.get("market_options") or {})
+    return (
+        source,
+        {key: value for key, value in defaults.items() if value is not None},
+        market_options,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -244,16 +276,16 @@ def _source_from_manifest(runtime: Runtime, model: str) -> tuple[str, dict[str, 
 # ---------------------------------------------------------------------------
 def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
     params = parse_params(args.param)
-    wrapped = _market_source(args.data, args)
     defaults: dict[str, Any] = {}
     if client is not None:
         data: Any = _client_data(args.data, args)
     else:
         assert runtime is not None
-        if wrapped is not None:
-            data = wrapped
+        if args.data is not None:
+            data, persisted = args.data, None
         else:
-            data, defaults = _source_from_manifest(runtime, args.model)
+            data, defaults, persisted = _source_from_manifest(runtime, args.model)
+        data = _wrap_market(data, args, persisted)
     options = {
         "target": args.target,
         "horizon": args.horizon,
@@ -270,6 +302,7 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
         else (args.time_column or defaults.get("time_column")),
     }
     if client is not None:
+        options.update(_market_kwargs(args))
         result = client.forecast(args.model, data, **options)
     else:
         assert runtime is not None
@@ -283,16 +316,16 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
 
 def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
     params = parse_params(args.param)
-    wrapped = _market_source(args.data, args)
     defaults: dict[str, Any] = {}
     if client is not None:
         data: Any = _client_data(args.data, args)
     else:
         assert runtime is not None
-        if wrapped is not None:
-            data = wrapped
+        if args.data is not None:
+            data, persisted = args.data, None
         else:
-            data, defaults = _source_from_manifest(runtime, args.model)
+            data, defaults, persisted = _source_from_manifest(runtime, args.model)
+        data = _wrap_market(data, args, persisted)
     options = {
         "target": args.target,
         "horizon": args.horizon,
@@ -311,6 +344,7 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
         "from_scratch": not args.finetune,
     }
     if client is not None:
+        options.update(_market_kwargs(args))
         result = client.train(args.model, data, **options)
     else:
         assert runtime is not None
@@ -633,7 +667,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     else:
         render = lambda event: live_event(console, event, verbose=args.verbose)  # noqa: E731
 
-    wrapped = _market_source(args.data, args)
+    wrapped = _market_source(args.data, args) if args.data is not None else None
     if client is not None:
         failed = False
         try:
@@ -655,6 +689,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
                 emit=args.emit,
                 max_updates=args.max_updates,
                 duration=args.duration,
+                **_market_kwargs(args),
             ):
                 render(event)
                 if event.get("event") == "error" and event.get("stage") == "run":
@@ -667,8 +702,10 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     defaults: dict[str, Any] = {}
     if wrapped is not None:
         source = wrapped
+        persisted = None
     else:
-        source, defaults = _source_from_manifest(runtime, args.model)
+        source, defaults, persisted = _source_from_manifest(runtime, args.model)
+    source = _wrap_market(source, args, persisted)
     options = LiveOptions(
         model=args.model,
         source=source,

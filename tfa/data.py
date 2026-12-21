@@ -614,15 +614,22 @@ def _normalize(
     selected_time = time_column
     if time_column:
         matches = [c for c in frame.columns if str(c).lower() == str(time_column).lower()]
-        if not matches:
+        if matches:
+            selected_time = matches[0]
+            time_series = _parse_times(frame[selected_time])
+            if time_series is None:
+                raise DataError(f"time column {selected_time!r} is not parseable as timestamps")
+            frame = frame.drop(columns=[selected_time])
+        elif isinstance(frame.index, pd.DatetimeIndex) and (
+            (frame.index.name and str(frame.index.name).lower() == str(time_column).lower())
+            or (not frame.index.name and str(time_column).lower() == "timestamp")
+        ):
+            time_series = pd.Series(frame.index, index=frame.index)
+            selected_time = time_column
+        else:
             raise DataError(
                 f"time column {time_column!r} not found; columns: {list(frame.columns)}"
             )
-        selected_time = matches[0]
-        time_series = _parse_times(frame[selected_time])
-        if time_series is None:
-            raise DataError(f"time column {selected_time!r} is not parseable as timestamps")
-        frame = frame.drop(columns=[selected_time])
     elif isinstance(frame.index, pd.DatetimeIndex):
         time_series = pd.Series(frame.index, index=frame.index)
         selected_time = frame.index.name or "timestamp"
@@ -847,7 +854,12 @@ def load_data(
     if isinstance(source, SeriesData):
         return source
     if values is not None:
-        source = {"values": values, "timestamps": timestamps, "target": target}
+        source = {
+            "values": values,
+            "timestamps": timestamps,
+            "target": target,
+            "time_column": time_column,
+        }
         target = None
     elif csv is not None:
         source = {"csv": csv}
@@ -868,18 +880,29 @@ def load_data(
         "timeout": market_timeout,
         "retries": market_retries,
     }
-    frame, label, _suffix = _read_source(
-        source,
-        delimiter,
-        {key: value for key, value in market_options.items() if value is not None},
-    )
+    if (
+        isinstance(source, dict)
+        and "source" in source
+        and not any(key in source for key in ("values", "csv", "data"))
+    ):
+        for key in MARKET_OPTION_KEYS:
+            alias = f"market_{key}"
+            if market_options.get(key) is None:
+                if key in source and source[key] is not None:
+                    market_options[key] = source[key]
+                elif alias in source and source[alias] is not None:
+                    market_options[key] = source[alias]
+    effective_market_options = {
+        key: value for key, value in market_options.items() if value is not None
+    }
+    frame, label, _suffix = _read_source(source, delimiter, effective_market_options)
     if not isinstance(frame, pd.DataFrame):
         frame = _payload_frame(frame)
     if target is None and isinstance(source, dict):
         target = source.get("target") or None
         time_column = time_column or source.get("time_column")
         freq = freq or source.get("freq")
-    return _normalize(
+    series = _normalize(
         frame,
         time_column=time_column,
         target=target,
@@ -888,3 +911,6 @@ def load_data(
         resample=resample,
         source=label,
     )
+    if effective_market_options and series.meta.get("market") is not None:
+        series.meta["market_request"] = effective_market_options
+    return series

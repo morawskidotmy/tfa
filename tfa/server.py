@@ -434,12 +434,12 @@ class TFAHandler(BaseHTTPRequestHandler):
                 "values": body["values"],
                 "timestamps": body.get("timestamps"),
                 "target": body.get("target"),
+                "time_column": body.get("time_column"),
             }
         return None
 
     @staticmethod
-    def _market_options(body: dict[str, Any], source: Any) -> Any:
-        """Fold top-level market_* request fields into the source payload."""
+    def _market_fields(body: dict[str, Any]) -> dict[str, Any]:
         options = {
             "series": body.get("market_series"),
             "limit": body.get("market_limit"),
@@ -449,12 +449,19 @@ class TFAHandler(BaseHTTPRequestHandler):
             "outcome": body.get("market_outcome"),
             "candidates": body.get("market_candidates"),
         }
-        options = {key: value for key, value in options.items() if value is not None}
+        return {key: value for key, value in options.items() if value is not None}
+
+    @staticmethod
+    def _market_options(body: dict[str, Any], source: Any) -> Any:
+        """Fold top-level market_* request fields into the source payload."""
+        options = TFAHandler._market_fields(body)
         if not options or not isinstance(source, str) or "://" not in source:
             return source
         return {"source": source, **options}
 
-    def _manifest_source(self, model: str) -> tuple[Any, dict[str, Any]]:
+    def _manifest_source(
+        self, model: str, body: dict[str, Any] | None = None
+    ) -> tuple[Any, dict[str, Any]]:
         manifest, _ = self.runtime.resolve(model)
         data = manifest.get("data") or {}
         source = data.get("source")
@@ -463,6 +470,11 @@ class TFAHandler(BaseHTTPRequestHandler):
                 "no data supplied; pass `data`, `source`, `csv` or `values`, "
                 "or train the model with a data source first"
             )
+        options = dict(data.get("market_options") or {})
+        if body is not None:
+            options.update(self._market_fields(body))
+        if options and isinstance(source, str) and "://" in source:
+            source = {"source": source, **options}
         defaults = {
             "fill": data.get("fill") or manifest.get("fill"),
             "freq": data.get("freq") or manifest.get("freq"),
@@ -514,7 +526,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         data = self._data(body)
         defaults: dict[str, Any] = {}
         if data is None:
-            data, defaults = self._manifest_source(model)
+            data, defaults = self._manifest_source(model, body)
         with self.runtime.session(
             model,
             "forecast",
@@ -551,7 +563,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             model = body.get("model") or body.get("name")
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
-            data, defaults = self._manifest_source(model)
+            data, defaults = self._manifest_source(model, body)
         return self.runtime.inspect_data(
             data,
             target=body.get("target"),
@@ -569,7 +581,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         data = self._data(body)
         defaults: dict[str, Any] = {}
         if data is None:
-            data, defaults = self._manifest_source(model)
+            data, defaults = self._manifest_source(model, body)
         with self.runtime.session(
             model,
             "train",
@@ -606,7 +618,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         source = self._data(body)
         defaults: dict[str, Any] = {}
         if source is None:
-            source, defaults = self._manifest_source(model)
+            source, defaults = self._manifest_source(model, body)
 
         def option(key: str, default: Any) -> Any:
             value = body.get(key)

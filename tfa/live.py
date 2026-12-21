@@ -34,6 +34,7 @@ from .runtime import (
     RuntimeError_,
     Session,
     _clip_probability_forecast,
+    _market_persist_options,
     _persisted_source,
     _round,
     _timestamp,
@@ -392,16 +393,10 @@ class LiveRunner:
             except (OSError, TypeError):
                 pass
         target = self.options.target
-        market_series = str(self.options.market_series or "price")
-        if (
-            target
-            and _market_url_kind(source) == "event"
-            and market_series == "price"
-            and target not in {"price", "volume", "open_interest"}
-        ):
-            # Event URLs expand to candidate contracts; keep every candidate
-            # column in memory and select the explicit target after loading.
-            target = None
+        if _is_market_source(source):
+            # Market frames keep every numeric column; the explicit target is
+            # selected after loading (candidate columns for event URLs).
+            target = "all"
         series = load_data(
             source,
             target=target,
@@ -562,6 +557,7 @@ class LiveRunner:
                         "target": self._target,
                         "time_column": self.options.time_column or self._series.time_col,
                         "fill": self.options.fill,
+                        "market_options": _market_persist_options(self._series),
                     },
                     "metrics": self._tracker.metrics(),
                     "trained_at": now_iso(),
@@ -739,9 +735,22 @@ class LiveRunner:
             if "," in str(self._target):
                 self._target = str(self._target).split(",")[0].strip()
             if self._target not in series.frame.columns:
-                if explicit_target:
+                if (
+                    explicit_target
+                    and market_meta.get("multi_series")
+                    and self._target in {"price", "volume", "open_interest"}
+                ):
+                    explicit_target = False
+                    current = {
+                        target: float(series.frame[target].dropna().iloc[-1])
+                        for target in series.targets
+                        if series.frame[target].notna().any()
+                    }
+                    self._target = max(current, key=current.get) if current else series.targets[0]
+                elif explicit_target:
                     raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
-                self._target = series.targets[0]
+                else:
+                    self._target = series.targets[0]
             self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
             if self._is_adapter:
                 engine.params["horizon"] = max(

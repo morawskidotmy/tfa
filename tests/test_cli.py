@@ -208,6 +208,54 @@ def test_manifest_fill_and_time_column_defaults(tmp_path: Path, capsys):
     assert payload["values"] == [4.375, 4.375]
 
 
+def test_manifest_market_options_and_cli_override(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+    calls: list[dict] = []
+
+    def fake_fetch(source, **kwargs):
+        calls.append(dict(kwargs))
+        frame = pd.DataFrame({"price": np.linspace(0.2, 0.4, 12)}, index=index)
+        meta = {"provider": "kalshi", "title": "Test", "series": kwargs.get("series", "price")}
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    url = "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+    assert (
+        main(
+            [
+                "train",
+                "naive",
+                "-d",
+                url,
+                "--market-outcome",
+                "no",
+                "--market-candidates",
+                "all",
+                "--target",
+                "price",
+                "--horizon",
+                "2",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    calls.clear()
+    assert main(["run", "naive", "--market-series", "volume", "--json"]) == 0
+    capsys.readouterr()
+    assert calls and calls[-1]["series"] == "volume"
+    assert calls[-1]["outcome"] == "no"
+    assert calls[-1]["candidates"] == "all"
+
+
 def test_errors(csv_path: Path, capsys):
     assert main(["run", "definitely-not-real", "-d", str(csv_path)]) == 1
     assert "unknown model" in capsys.readouterr().err.lower()

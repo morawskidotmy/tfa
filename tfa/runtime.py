@@ -108,6 +108,44 @@ def _persisted_source(source: Any) -> str:
     return str(path) if path.is_absolute() else ""
 
 
+def _market_persist_options(series: SeriesData) -> dict[str, Any] | None:
+    meta = series.meta if isinstance(series.meta, dict) else {}
+    market = meta.get("market")
+    if not isinstance(market, dict):
+        return None
+    options = dict(meta.get("market_request") or {})
+    if "series" not in options:
+        if market.get("multi_series"):
+            options["series"] = "price"
+        elif market.get("series") in {"price", "volume", "open_interest"}:
+            options["series"] = market["series"]
+    if "outcome" not in options and market.get("outcome"):
+        options["outcome"] = market["outcome"]
+    if "candidates" not in options and market.get("multi_series"):
+        count = market.get("candidate_count")
+        if isinstance(count, int) and count > 0:
+            options["candidates"] = count
+    return options or None
+
+
+def _canonical_targets(series: SeriesData, target: str | None) -> str | None:
+    if target is None:
+        return None
+    text = str(target)
+    if text.lower() == "all":
+        return "all"
+    resolved: list[str] = []
+    for name in _split_targets(text):
+        if name in series.frame.columns:
+            resolved.append(name)
+            continue
+        matches = [col for col in series.frame.columns if str(col).lower() == name.lower()]
+        if not matches:
+            raise DataError(f"target column(s) {name} not in {list(series.frame.columns)}")
+        resolved.append(matches[0])
+    return ",".join(resolved)
+
+
 MAX_HORIZON = 10000
 MAX_EPOCHS = 100000
 MAX_CHANGEPOINTS = 50
@@ -643,7 +681,17 @@ class Runtime:
         if str(requested).lower() == "all":
             return list(series.targets)
         names = _split_targets(str(requested))
-        missing = [name for name in names if name not in series.frame.columns]
+        resolved: list[str] = []
+        missing: list[str] = []
+        for name in names:
+            if name in series.frame.columns:
+                resolved.append(name)
+                continue
+            matches = [col for col in series.frame.columns if str(col).lower() == name.lower()]
+            if matches:
+                resolved.append(matches[0])
+            else:
+                missing.append(name)
         if missing:
             if explicit:
                 raise DataError(
@@ -651,10 +699,10 @@ class Runtime:
                 )
             # The saved model may remember a target from another dataset. Only
             # fall back when the caller did not ask for a specific column.
-            names = [name for name in names if name in series.frame.columns]
-            if not names:
+            resolved = [name for name in resolved if name in series.frame.columns]
+            if not resolved:
                 return [series.targets[0]]
-        return names
+        return resolved
 
     def _history(self, series: SeriesData, target: str, limit: int = 64) -> Json:
         values = series.frame[target].to_numpy(dtype=float)
@@ -692,14 +740,7 @@ class Runtime:
         _validate_limits(params)
         if horizon is not None:
             horizon = _validate_horizon(horizon)
-        if target is not None and str(target).lower() != "all":
-            missing = [
-                name for name in _split_targets(str(target)) if name not in series.frame.columns
-            ]
-            if missing:
-                raise DataError(
-                    f"target column(s) {', '.join(missing)} not in {list(series.frame.columns)}"
-                )
+        target = _canonical_targets(series, target)
         for col in series.frame.columns:
             if not np.all(np.isfinite(series.values(col))):
                 raise DataError(
@@ -838,6 +879,7 @@ class Runtime:
                             "target": column,
                             "time_column": series.time_col,
                             "fill": fill,
+                            "market_options": _market_persist_options(series),
                         },
                         "metrics": eval_metrics,
                         "trained_at": now_iso(),
@@ -915,14 +957,7 @@ class Runtime:
                 raise RuntimeError_("holdout must be a non-negative number")
             if not math.isfinite(float(holdout)) or float(holdout) < 0:
                 raise RuntimeError_("holdout must be a non-negative number")
-        if target is not None and str(target).lower() != "all":
-            missing = [
-                name for name in _split_targets(str(target)) if name not in series.frame.columns
-            ]
-            if missing:
-                raise DataError(
-                    f"target column(s) {', '.join(missing)} not in {list(series.frame.columns)}"
-                )
+        target = _canonical_targets(series, target)
         check_target = (
             _split_targets(str(target))[0]
             if target is not None and str(target).lower() != "all"
@@ -1026,6 +1061,7 @@ class Runtime:
             "target": column,
             "time_column": series.time_col,
             "fill": fill,
+            "market_options": _market_persist_options(series),
         }
         if save:
             manifest = self.store.save_engine(

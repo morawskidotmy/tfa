@@ -539,22 +539,24 @@ def test_live_market_explicit_target_keeps_all_candidates(runtime, monkeypatch):
         return series
 
     monkeypatch.setattr(live_module, "load_data", fake_load)
-    events: list[dict] = []
-    options = LiveOptions(
-        model="naive",
-        source="https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28",
-        target="Jon Ossoff",
-        interval=0.05,
-        horizon=2,
-        retrain=False,
-        save=False,
-        duration=0.12,
-    )
-    LiveRunner(runtime, options).run(events.append)
-    assert seen_targets and all(target is None for target in seen_targets)
-    initial = next(event for event in events if event.get("reason") == "initial")
-    assert initial["target"] == "Jon Ossoff"
-    assert len(initial["market_items"]) == 3
+    for requested, expected in (("Jon Ossoff", "Jon Ossoff"), ("price", "Jon Ossoff")):
+        seen_targets.clear()
+        events: list[dict] = []
+        options = LiveOptions(
+            model="naive",
+            source="https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28",
+            target=requested,
+            interval=0.05,
+            horizon=2,
+            retrain=False,
+            save=False,
+            duration=0.12,
+        )
+        LiveRunner(runtime, options).run(events.append)
+        assert seen_targets and all(target == "all" for target in seen_targets)
+        initial = next(event for event in events if event.get("reason") == "initial")
+        assert initial["target"] == expected
+        assert len(initial["market_items"]) == 3
 
 
 def test_live_single_market_explicit_series_target(runtime, monkeypatch):
@@ -594,7 +596,7 @@ def test_live_single_market_explicit_series_target(runtime, monkeypatch):
         duration=0.12,
     )
     LiveRunner(runtime, options).run(events.append)
-    assert seen_targets and all(target == "volume" for target in seen_targets)
+    assert seen_targets and all(target == "all" for target in seen_targets)
     initial = next(event for event in events if event.get("reason") == "initial")
     assert initial["target"] == "volume"
     assert initial["values"] == pytest.approx([2200.0, 2200.0])

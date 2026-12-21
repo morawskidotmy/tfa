@@ -239,6 +239,24 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_datetime_index_time_column_and_values_custom_name():
+    index = pd.DatetimeIndex(pd.date_range("2024-01-01", periods=4, freq="D"), name="timestamp")
+    frame = pd.DataFrame({"price": [0.2, 0.3, 0.4, 0.5]}, index=index)
+    series = load_data(frame, time_column="timestamp", target="price")
+    assert series.time_col == "timestamp"
+    assert series.n == 4
+
+    values = load_data(
+        values=[1.0, 2.0, 3.0, 4.0],
+        timestamps=["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"],
+        time_column="ts",
+        target="sales",
+    )
+    assert values.time_col == "ts"
+    assert values.targets == ["sales"]
+    assert isinstance(values.index, pd.DatetimeIndex)
+
+
 def test_dict_values_with_timestamps_keep_dates():
     stamps = pd.date_range("2024-01-01", periods=4, freq="D")
     series = load_data(values={"sales": [1.0, 2.0, 3.0, 4.0]}, timestamps=stamps)

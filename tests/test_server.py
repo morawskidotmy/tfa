@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -693,6 +694,84 @@ def test_manifest_defaults_applied_on_data_less_forecast(live_server, tmp_path: 
     client.train("theta", {"csv": inline}, horizon=2, save=True)
     with pytest.raises(ClientError, match="no data supplied"):
         client.forecast("theta")
+
+
+def test_saved_market_model_reload_and_options(live_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+    calls: list[dict] = []
+
+    def fake_fetch(source, **kwargs):
+        calls.append(dict(kwargs))
+        frame = pd.DataFrame({"price": np.linspace(0.2, 0.4, 12)}, index=index)
+        meta = {
+            "provider": "kalshi",
+            "title": "Test market",
+            "market_type": "binary",
+            "series": kwargs.get("series", "price"),
+            "multi_series": bool(kwargs.get("candidates")),
+        }
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    _server, _store, url = live_server
+    client = Client(url)
+    url_source = "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+    client.train(
+        "naive",
+        url_source,
+        market_candidates="all",
+        market_outcome="no",
+        target="price",
+        horizon=2,
+        save=True,
+    )
+    saved = client.show("naive")["manifest"]["data"]
+    assert saved["time_column"] == "timestamp"
+    assert saved["market_options"]["candidates"] == "all"
+    assert saved["market_options"]["outcome"] == "no"
+    calls.clear()
+    result = client.forecast("naive", horizon=2, evaluate=False)
+    assert len(result["values"]) == 2
+    assert calls and calls[-1]["candidates"] == "all"
+    assert calls[-1]["outcome"] == "no"
+    calls.clear()
+    client.forecast("naive", horizon=2, evaluate=False, market_series="volume")
+    assert calls and calls[-1]["series"] == "volume"
+    calls.clear()
+    info = client.forecast(
+        "naive",
+        {
+            "values": [1, 2, 3, 4],
+            "timestamps": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+            "time_column": "ts",
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert "2026-01-05" in str(info["forecast"][0]["timestamp"])
+
+
+def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    result = client.forecast("theta", str(csv_path), target="SALES", horizon=2)
+    assert result["target"] == "sales"
+    stamped = client.forecast(
+        "naive",
+        {
+            "values": [1, 2, 3, 4],
+            "timestamps": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+            "time_column": "ts",
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert stamped["freq"] == "D"
+    assert "2026-01-05" in str(stamped["forecast"][0]["timestamp"])
 
 
 def test_duplicate_server_create(live_server):

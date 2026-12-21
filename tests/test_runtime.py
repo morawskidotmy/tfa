@@ -469,6 +469,13 @@ def test_create_does_not_hold_store_lock_while_training(
     assert runtime.store.exists("slow")
 
 
+def test_mixed_case_targets_resolve_canonically(runtime: Runtime, csv_path: Path):
+    result = runtime.forecast("theta", csv_path, target="SALES", horizon=2)
+    assert result["target"] == "sales"
+    trained = runtime.train("theta", csv_path, target="SALES", horizon=2, save=False)
+    assert trained["target"] == "sales"
+
+
 def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):
     index = pd.date_range("2026-01-01", periods=12, freq="D")
     values = np.linspace(3.60, 3.75, 12)
