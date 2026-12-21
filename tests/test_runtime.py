@@ -251,10 +251,59 @@ def test_create_unknown_base(runtime: Runtime):
         runtime.create("x", "FROM nope-not-real\n", train=False)
 
 
+def test_create_failure_is_atomic_and_force_preserves_old(
+    runtime: Runtime, csv_path: Path, tmp_path: Path
+):
+    with pytest.raises(DataError):
+        runtime.create("bad", "FROM theta\nTRAIN /definitely/missing.csv\n")
+    assert not runtime.store.exists("bad")
+
+    runtime.train("theta", csv_path, horizon=3)
+    before = runtime.store.read_manifest("theta")
+    weights = runtime.store.path_for("theta") / "weights.npz"
+    original = weights.read_bytes()
+    with pytest.raises(DataError):
+        runtime.create(
+            "theta",
+            "FROM theta\nTRAIN /definitely/missing.csv\n",
+            force=True,
+        )
+    after = runtime.store.read_manifest("theta")
+    assert after["trained_at"] == before["trained_at"]
+    assert weights.read_bytes() == original
+
+
+def test_create_rejects_non_finite_params(runtime: Runtime):
+    with pytest.raises(RuntimeError, match="finite"):
+        runtime.create("bad", "FROM theta\n", params={"alpha": float("nan")}, train=False)
+    assert not runtime.store.exists("bad")
+
+
+def test_forecast_rejects_non_finite_params(runtime: Runtime, csv_path: Path):
+    with pytest.raises(RuntimeError, match="finite"):
+        runtime.forecast("theta", csv_path, horizon=2, params={"alpha": float("inf")})
+
+
+def test_forecast_adapter_save_does_not_persist_state(runtime: Runtime, csv_path: Path):
+    runtime.forecast("chronos-2", csv_path, horizon=3, save=True)
+    manifest = runtime.store.read_manifest("chronos-2")
+    assert manifest["state_file"] is None
+    assert not (runtime.store.path_for("chronos-2") / "weights.npz").exists()
+
+
+def test_forecast_fill_none_rejects_missing_values(runtime: Runtime, tmp_path: Path):
+    path = tmp_path / "missing.csv"
+    path.write_text("date,sales\n2024-01-01,1\n2024-01-02,\n2024-01-03,3\n", encoding="utf-8")
+    with pytest.raises(DataError, match="missing or non-finite"):
+        runtime.forecast("naive", path, horizon=2, fill="none", evaluate_=False)
+
+
 def test_show_and_inspect(runtime: Runtime, csv_path: Path):
     runtime.train("theta", csv_path, horizon=3)
     info = runtime.show("theta")
     assert info["manifest"]["name"] == "theta:latest"
+    assert "_path" not in info["manifest"]
+    assert "size" not in info["manifest"]
     assert info["engine"]["name"] == "theta"
     assert "modelfile" not in info
     inspected = runtime.inspect_data(csv_path)

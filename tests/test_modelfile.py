@@ -85,6 +85,12 @@ def test_bad_horizon_and_fill():
         parse("FROM theta\nFILL magic\n")
 
 
+def test_non_finite_params_rejected():
+    for token in ("nan", "inf", "-inf", "Infinity"):
+        with pytest.raises(ModelfileError, match="non-finite"):
+            parse(f"FROM theta\nPARAM alpha {token}\n")
+
+
 def test_parse_missing_file(tmp_path: Path):
     with pytest.raises(ModelfileError, match="not found"):
         parse_file(tmp_path / "no-such-file")

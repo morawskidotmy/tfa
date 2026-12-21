@@ -48,11 +48,19 @@ class _AdapterEngine(BaseEngine):
         return info
 
     def to_state(self) -> dict[str, Any]:
-        # Adapters are not serialized; their checkpoints live upstream.
-        state = super().to_state()
-        return {
-            k: v for k, v in state.items() if isinstance(v, (np.ndarray, int, float, bool, str))
-        }
+        # Adapters are not serialized; their checkpoints live upstream. Keep
+        # plain state for cloning, but never stringify backend objects.
+        state: dict[str, Any] = {}
+        for key, value in self.__dict__.items():
+            if key in {"params", "_backend"}:
+                continue
+            if key == "_fitted":
+                state["fitted"] = bool(value)
+            elif isinstance(value, (np.ndarray, str, int, float, bool, type(None))):
+                state[key] = value
+            elif isinstance(value, (list, tuple)):
+                state[key] = list(value)
+        return state
 
     def finetune(self, y, epochs: int | None = None, lr: float | None = None, **kwargs) -> dict:
         self.fit(y, **kwargs)

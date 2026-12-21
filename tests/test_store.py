@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -133,6 +134,37 @@ def test_corrupt_manifest(store: ModelStore):
     assert store.list() == []
     with pytest.raises(StoreError, match="corrupt"):
         store.read_manifest("broken")
+
+
+def test_missing_weights_and_unsafe_state_file_rejected(store: ModelStore, seasonal_y: np.ndarray):
+    engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    store.create("theta", "theta", engine.params)
+    store.save_engine("theta", engine)
+    (store.path_for("theta") / "weights.npz").unlink()
+    with pytest.raises(StoreError, match="missing"):
+        store.load_engine("theta")
+
+    store.create("unsafe", "theta")
+    manifest = store.read_manifest("unsafe")
+    manifest["state_file"] = "../escape.npz"
+    store.write_manifest("unsafe", manifest)
+    with pytest.raises(StoreError, match="state_file"):
+        store.load_engine("unsafe")
+
+
+def test_manifest_writes_strict_json_and_no_temp_files(store: ModelStore, seasonal_y: np.ndarray):
+    engine = build_engine("naive").fit(seasonal_y)
+    store.create("theta", "naive")
+    store.save_engine("theta", engine)
+    store.update("theta", target="sales")
+    text = (store.path_for("theta") / "manifest.json").read_text(encoding="utf-8")
+    json.loads(text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    leftovers = list(store.path_for("theta").glob("*.tmp")) + list(
+        store.path_for("theta").glob(".*.tmp")
+    )
+    assert leftovers == []
+    store.copy("theta", "copy")
+    assert store.read_manifest("copy")["name"] == "copy:latest"
 
 
 def test_lock_is_reentrant(store: ModelStore):

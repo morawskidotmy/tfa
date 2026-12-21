@@ -6,9 +6,11 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
+import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from . import config
+from .jsonutil import dumps as json_dumps
 from .models import build_engine
 
 _REF_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[a-z0-9._-]+)?$", re.IGNORECASE)
@@ -128,7 +131,14 @@ class ModelStore:
     # -- manifests ---------------------------------------------------------
     def list(self) -> list[dict[str, Any]]:
         manifests: list[dict[str, Any]] = []
+        root = self.root.resolve()
         for path in self.root.rglob("manifest.json"):
+            try:
+                relative = path.parent.resolve().relative_to(root)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in relative.parts):
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -154,10 +164,10 @@ class ModelStore:
         manifest["size"] = self._dir_size(path.parent)
         return manifest
 
-    def write_manifest(self, ref: str, manifest: dict[str, Any]) -> dict[str, Any]:
-        ref = normalize_ref(ref)
-        path = self.path_for(ref)
-        path.mkdir(parents=True, exist_ok=True)
+    def _write_manifest_file(
+        self, directory: Path, ref: str, manifest: dict[str, Any]
+    ) -> dict[str, Any]:
+        directory.mkdir(parents=True, exist_ok=True)
         manifest = dict(manifest)
         manifest["name"] = ref
         manifest.setdefault("version", config.MODEL_SCHEMA_VERSION)
@@ -165,10 +175,21 @@ class ModelStore:
         manifest["modified_at"] = now_iso()
         manifest.pop("_path", None)
         manifest.pop("size", None)
-        tmp = path / "manifest.json.tmp"
-        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path / "manifest.json")
+        text = json_dumps(manifest, indent=2, sort_keys=True)
+        fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=".manifest.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp_name, directory / "manifest.json")
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_name)
+            raise
         return manifest
+
+    def write_manifest(self, ref: str, manifest: dict[str, Any]) -> dict[str, Any]:
+        ref = normalize_ref(ref)
+        return self._write_manifest_file(self.path_for(ref), ref, manifest)
 
     # -- lifecycle ---------------------------------------------------------
     def create(
@@ -182,10 +203,9 @@ class ModelStore:
     ) -> dict[str, Any]:
         ref = normalize_ref(ref)
         with self.lock():
-            if self.exists(ref):
-                if not force:
-                    raise ModelExists(f"model {ref!r} already exists (use --force to overwrite)")
-                shutil.rmtree(self.path_for(ref))
+            path = self.path_for(ref)
+            if path.exists() and not force:
+                raise ModelExists(f"model {ref!r} already exists (use --force to overwrite)")
             manifest = {
                 "name": ref,
                 "engine": engine,
@@ -200,7 +220,26 @@ class ModelStore:
                 "runs": 0,
                 **extra,
             }
-            return self.write_manifest(ref, manifest)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=f".{path.name}.staging-", dir=path.parent))
+            backup: Path | None = None
+            written = manifest
+            try:
+                written = self._write_manifest_file(staging, ref, manifest)
+                if path.exists():
+                    backup = path.with_name(f".{path.name}.backup-{uuid.uuid4().hex}")
+                    os.replace(path, backup)
+                os.replace(staging, path)
+            except BaseException:
+                if not path.exists() and backup is not None and backup.exists():
+                    os.replace(backup, path)
+                    backup = None
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+            else:
+                if backup is not None:
+                    shutil.rmtree(backup, ignore_errors=True)
+            return written
 
     def delete(self, ref: str) -> None:
         with self.lock():
@@ -215,15 +254,27 @@ class ModelStore:
             if src is None:
                 raise ModelNotFound(f"model {source!r} not found")
             dst = normalize_ref(destination)
-            if self.exists(dst):
+            dst_path = self.path_for(dst)
+            if dst_path.exists():
                 raise ModelExists(f"model {dst!r} already exists")
-            shutil.copytree(self.path_for(src), self.path_for(dst))
-            manifest = self.read_manifest(dst)
-            manifest["name"] = dst
-            manifest["created_at"] = now_iso()
-            manifest.pop("_path", None)
-            manifest.pop("size", None)
-            self.write_manifest(dst, manifest)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(
+                tempfile.mkdtemp(prefix=f".{dst_path.name}.staging-", dir=dst_path.parent)
+            )
+            try:
+                shutil.copytree(self.path_for(src), staging, dirs_exist_ok=True)
+                manifest = self.read_manifest(src)
+                manifest["name"] = dst
+                manifest["created_at"] = now_iso()
+                manifest.pop("_path", None)
+                manifest.pop("size", None)
+                self._write_manifest_file(staging, dst, manifest)
+                if dst_path.exists():
+                    raise ModelExists(f"model {dst!r} already exists")
+                os.replace(staging, dst_path)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
             return dst
 
     def update(self, ref: str, **fields: Any) -> dict[str, Any]:
@@ -274,10 +325,15 @@ class ModelStore:
                 manifest["state"] = scalars
                 manifest["state_file"] = "weights.npz" if arrays else None
                 if arrays:
-                    tmp = path / "weights.npz.tmp"
-                    with tmp.open("wb") as handle:
-                        np.savez_compressed(handle, **arrays)
-                    os.replace(tmp, path / "weights.npz")
+                    fd, tmp_name = tempfile.mkstemp(dir=path, prefix=".weights.", suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as handle:
+                            np.savez_compressed(handle, **arrays)
+                        os.replace(tmp_name, path / "weights.npz")
+                    except BaseException:
+                        with suppress(OSError):
+                            os.unlink(tmp_name)
+                        raise
                 else:
                     weights = path / "weights.npz"
                     if weights.exists():
@@ -307,9 +363,18 @@ class ModelStore:
         engine = build_engine(engine_name, effective)
         state: dict[str, Any] = dict(manifest.get("state") or {})
         state_file = manifest.get("state_file")
-        if state_file and not params:
+        if state_file is not None:
+            if (
+                not isinstance(state_file, str)
+                or not state_file
+                or Path(state_file).name != state_file
+                or state_file in {".", ".."}
+            ):
+                raise StoreError(f"invalid state_file for {resolved}: {state_file!r}")
             weights = self.path_for(resolved) / state_file
-            if weights.is_file():
+            if not weights.is_file():
+                raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
+            if not params:
                 try:
                     with np.load(weights, allow_pickle=False) as data:
                         for key in data.files:

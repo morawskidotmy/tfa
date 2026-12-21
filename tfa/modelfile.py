@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,9 +65,12 @@ def _parse_value(text: str):
     except ValueError:
         pass
     try:
-        return float(text)
+        number = float(text)
     except ValueError:
         return text
+    if not math.isfinite(number):
+        raise ModelfileError(f"non-finite number {text!r}")
+    return number
 
 
 def _strip_comment(line: str) -> str:

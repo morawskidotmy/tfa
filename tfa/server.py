@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import select
+import socket
 import sys
+import threading
 import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,14 +45,24 @@ class PayloadTooLarge(ValueError):
     pass
 
 
-def _host_name(header: str) -> str:
+def _split_host_port(header: str) -> tuple[str, int | None]:
     text = header.strip()
     if text.startswith("["):
         end = text.find("]")
-        return text[1:end].lower() if end > 0 else text.lower()
+        if end > 0:
+            host = text[1:end].lower()
+            rest = text[end + 1 :]
+            port = int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else None
+            return host, port
+        return text.lower(), None
     if text.count(":") == 1:
-        return text.rsplit(":", 1)[0].lower()
-    return text.lower()
+        host, raw_port = text.rsplit(":", 1)
+        return host.lower(), int(raw_port) if raw_port.isdigit() else None
+    return text.lower(), None
+
+
+def _host_name(header: str) -> str:
+    return _split_host_port(header)[0]
 
 
 def _is_loopback(host: str) -> bool:
@@ -60,6 +73,31 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(name).is_loopback
     except ValueError:
         return False
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _watch_disconnect(sock: socket.socket, runner: LiveRunner) -> None:
+    while not runner.stop_event.is_set():
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.2)
+        except (OSError, ValueError):
+            runner.stop()
+            return
+        if not readable:
+            continue
+        try:
+            peek = sock.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            runner.stop()
+            return
+        if not peek:
+            runner.stop()
+            return
 
 
 def _compact(value: Any, limit: int = 200) -> str:
@@ -97,21 +135,26 @@ class TFAHandler(BaseHTTPRequestHandler):
         self._json({"error": message}, status=status)
 
     def _allowed(self) -> bool:
-        host = self.headers.get("Host", "")
-        if host:
-            bind_host = getattr(self.server, "bind_host", "")
-            if bind_host and _is_loopback(bind_host) and not _is_loopback(host):
-                self._error("invalid Host header", 403)
+        host = self.headers.get("Host", "").strip()
+        if not host:
+            self._error("missing Host header", 403)
+            return False
+        bind_host = getattr(self.server, "bind_host", "")
+        if bind_host and _is_loopback(bind_host) and not _is_loopback(host):
+            self._error("invalid Host header", 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlparse(origin)
+            if parsed.scheme != "http" or not parsed.hostname:
+                self._error("cross-origin requests are not allowed", 403)
                 return False
-            origin = self.headers.get("Origin")
-            if origin:
-                parsed = urlparse(origin)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                    self._error("cross-origin requests are not allowed", 403)
-                    return False
-                if parsed.hostname.lower() != _host_name(host):
-                    self._error("cross-origin requests are not allowed", 403)
-                    return False
+            host_name, host_port = _split_host_port(host)
+            origin_port = parsed.port or 80
+            request_port = host_port if host_port is not None else 80
+            if parsed.hostname.lower() != host_name or origin_port != request_port:
+                self._error("cross-origin requests are not allowed", 403)
+                return False
         return True
 
     def _body(self) -> dict[str, Any]:
@@ -125,7 +168,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length)
         try:
-            payload = json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"invalid JSON body: {exc}") from exc
         if payload is None:
@@ -181,8 +224,11 @@ class TFAHandler(BaseHTTPRequestHandler):
                 q = (query.get("q") or [""])[0]
                 family = (query.get("family") or [None])[0]
                 backend = (query.get("backend") or [None])[0]
+                native = (query.get("native") or [""])[0].lower() in {"1", "true", "yes"}
                 models = []
                 for entry in catalog.search(q, family=family, backend=backend):
+                    if native and entry.backend != "builtin":
+                        continue
                     data = asdict(entry)
                     data["label"] = entry.label
                     data["runnable"] = entry.runnable
@@ -354,6 +400,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 params=body.get("params") or None,
                 force=bool(body.get("force")),
                 train=bool(body.get("train", True)),
+                base_dir=body.get("base_dir"),
             )
             manifest = result.get("manifest") or {}
             yield {
@@ -390,7 +437,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 fill=body.get("fill", "interpolate"),
                 freq=body.get("freq"),
                 time_column=body.get("time_column"),
-                include_history=bool(body.get("history", True)),
+                include_history=bool(body.get("history", body.get("include_history", True))),
                 session=session,
             )
         finally:
@@ -497,22 +544,35 @@ class TFAHandler(BaseHTTPRequestHandler):
             try:
                 self.wfile.write(json_dumps(event).encode("utf-8") + b"\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
                 disconnected = True
                 runner.stop()
             if event.get("event") == "stopped":
                 runner.stop()
 
+        watcher = threading.Thread(
+            target=_watch_disconnect,
+            args=(self.connection, runner),
+            name="tfa-live-watch",
+            daemon=True,
+        )
+        watcher.start()
+        status = "stopped"
         try:
             runner.run(send)
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
+            status = "disconnected"
             runner.stop()
         except Exception:
+            status = "error"
             # ``run`` already emitted an error event; headers are gone, so do
             # not attempt to send an HTTP error response here.
             runner.stop()
         finally:
             runner.stop()
+            if session.status == "running":
+                self.runtime.finish_session(session, status=status)
+            watcher.join(timeout=1.0)
 
 
 class TFAServer(ThreadingHTTPServer):

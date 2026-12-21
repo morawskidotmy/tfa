@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import difflib
 import importlib.util
+import math
+import shutil
+import tempfile
 import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,7 +26,7 @@ from .modelfile import parse as parse_modelfile
 from .models import UnknownModelError, build_engine, resolve_engine_name
 from .models.base import ModelError
 from .models.utils import infer_seasonality
-from .store import ModelNotFound, ModelStore, StoreError, normalize_ref, now_iso
+from .store import ModelExists, ModelNotFound, ModelStore, StoreError, normalize_ref, now_iso
 
 Json = dict[str, Any]
 
@@ -87,6 +91,22 @@ def _split_targets(value: str | None) -> list[str]:
     return [piece.strip() for piece in str(value).split(",") if piece.strip()]
 
 
+def _validate_params(value: Any, label: str = "params") -> None:
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, (int, float, np.number)):
+        if not math.isfinite(float(value)):
+            raise RuntimeError_(f"{label} must be finite")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_params(item, f"{label}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_params(item, f"{label}[{index}]")
+
+
 class Runtime:
     def __init__(self, store: ModelStore | None = None):
         self.store = store if store is not None else ModelStore()
@@ -120,6 +140,7 @@ class Runtime:
         force: bool = False,
     ) -> tuple[Json, bool]:
         """Return ``(manifest, pulled)`` for a model reference."""
+        _validate_params(params)
         canonical = self.store.find(ref)
         if canonical is not None and not force:
             return self.store.read_manifest(canonical), False
@@ -249,41 +270,67 @@ class Runtime:
         if entry is None:
             raise self._unknown(recipe.base)
         merged = {**entry.params, **recipe.params, **(params or {})}
+        _validate_params(merged)
         name = normalize_ref(name)
-        manifest = self.store.create(
-            name,
-            entry.id,
-            merged,
-            force=force,
-            backend=entry.backend,
-            catalog=entry.id,
-            family=entry.family,
-            display=entry.label,
-            source="modelfile",
-            modelfile=recipe.raw,
-        )
-        model_path = self.store.path_for(name)
-        (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
+        with self.store.lock():
+            model_path = self.store.path_for(name)
+            existed = model_path.exists()
+            if existed and not force:
+                raise ModelExists(f"model {name!r} already exists (use --force to overwrite)")
+            backup_dir: Path | None = None
+            backup_path: Path | None = None
+            if existed:
+                backup_dir = Path(tempfile.mkdtemp(prefix="tfa-backup-"))
+                backup_path = backup_dir / "model"
+                shutil.move(str(model_path), str(backup_path))
+            succeeded = False
+            try:
+                manifest = self.store.create(
+                    name,
+                    entry.id,
+                    merged,
+                    force=False,
+                    backend=entry.backend,
+                    catalog=entry.id,
+                    family=entry.family,
+                    display=entry.label,
+                    source="modelfile",
+                    modelfile=recipe.raw,
+                )
+                model_path = self.store.path_for(name)
+                (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
 
-        source = data if data is not None else recipe.train
-        result: Json = {"manifest": manifest}
-        if train and source is not None:
-            trained = self.train(
-                name,
-                source,
-                target=target or recipe.target,
-                horizon=horizon or recipe.horizon,
-                params=None,
-                fill=recipe.fill or "interpolate",
-                freq=recipe.freq,
-                save=True,
-                from_scratch=True,
-            )
-            result.update(trained)
-        return result
+                source = data if data is not None else recipe.train
+                result: Json = {"manifest": manifest}
+                if train and source is not None:
+                    trained = self.train(
+                        name,
+                        source,
+                        target=target or recipe.target,
+                        horizon=horizon or recipe.horizon,
+                        params=None,
+                        fill=recipe.fill or "interpolate",
+                        freq=recipe.freq,
+                        save=True,
+                        from_scratch=True,
+                    )
+                    result.update(trained)
+                succeeded = True
+                return result
+            except BaseException:
+                if self.store.exists(name):
+                    shutil.rmtree(self.store.path_for(name), ignore_errors=True)
+                if backup_path is not None and backup_path.exists():
+                    model_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(backup_path), str(model_path))
+                raise
+            finally:
+                if backup_dir is not None and (succeeded or not (backup_dir / "model").exists()):
+                    shutil.rmtree(backup_dir, ignore_errors=True)
 
     def show(self, ref: str) -> Json:
         manifest, _ = self.resolve(ref, auto_pull=False)
+        manifest = {key: value for key, value in manifest.items() if key not in {"_path", "size"}}
         info: Json = {"manifest": manifest}
         try:
             engine, _ = self.store.load_engine(manifest["name"])
@@ -411,6 +458,11 @@ class Runtime:
         shared: tuple[Any, Json] | None = None
         for column in targets:
             y = series.values(column)
+            if not np.all(np.isfinite(y)):
+                raise DataError(
+                    f"target {column!r} contains missing or non-finite values; "
+                    "choose a fill policy other than 'none'"
+                )
             if shared is not None:
                 engine, man = shared
             else:
@@ -418,7 +470,8 @@ class Runtime:
                 if len(targets) > 1:
                     shared = (engine, man)
             catalog_entry = self._lookup(man.get("catalog") or man.get("engine") or ref)
-            if catalog_entry is not None and catalog_entry.backend != "builtin":
+            is_adapter_here = catalog_entry is not None and catalog_entry.backend != "builtin"
+            if is_adapter_here:
                 engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
                 if series.freq:
                     engine.params["freq"] = series.freq
@@ -519,7 +572,7 @@ class Runtime:
             result["latest"] = _round(latest)
             result["delta"] = _round(records[-1]["value"] - latest) if records else 0.0
             if save and len(targets) == 1:
-                self.store.save_engine(ref, engine)
+                self.store.save_engine(ref, engine, save_state=not is_adapter_here)
                 self.store.update(
                     ref,
                     params=engine.params,
@@ -600,11 +653,17 @@ class Runtime:
             )
         column = targets[0]
         y = series.values(column)
+        if not np.all(np.isfinite(y)):
+            raise DataError(
+                f"target {column!r} contains missing or non-finite values; "
+                "choose a fill policy other than 'none'"
+            )
         horizon = int(horizon or manifest.get("horizon") or config.DEFAULT_HORIZON)
         if epochs is not None:
             params = {**(params or {}), "epochs": int(epochs)}
         if lr is not None:
             params = {**(params or {}), "lr": float(lr)}
+        _validate_params(params)
 
         catalog_entry = self._lookup(manifest.get("catalog") or manifest.get("engine") or ref)
         is_adapter = catalog_entry is not None and catalog_entry.backend != "builtin"

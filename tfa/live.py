@@ -287,6 +287,7 @@ class LiveRunner:
 
     def _load(self) -> SeriesData:
         source = self.options.source
+        stamp: tuple[int, int] | None = None
         if (
             isinstance(source, str)
             and not source.startswith(("http://", "https://"))
@@ -298,10 +299,9 @@ class LiveRunner:
                 stamp = (stat.st_mtime_ns, stat.st_size)
                 if self._file_stamp == stamp and self._series is not None:
                     return self._series
-                self._file_stamp = stamp
             except (OSError, TypeError):
                 pass
-        return load_data(
+        series = load_data(
             source,
             target=self.options.target,
             fill=self.options.fill,
@@ -315,6 +315,9 @@ class LiveRunner:
             market_outcome=self.options.market_outcome,
             market_candidates=self.options.market_candidates,
         )
+        if stamp is not None:
+            self._file_stamp = stamp
+        return series
 
     def _market_forecasts(self) -> list[dict[str, Any]]:
         """Forecast every charted candidate so live mode never shows one person."""
@@ -506,12 +509,18 @@ class LiveRunner:
                 if self._trainer_stop.is_set() or self.stop_event.is_set():
                     break
                 with self._state_lock:
+                    if self._trainer_stop.is_set() or self.stop_event.is_set():
+                        break
                     if generation <= self._generation:
                         self._engine = engine
                         self._generation += 1
                         self._manifest["trained_at"] = now_iso()
+                if self._trainer_stop.is_set() or self.stop_event.is_set():
+                    break
                 elapsed = time.perf_counter() - started
                 self._save(engine)
+                if self._trainer_stop.is_set() or self.stop_event.is_set():
+                    break
                 self._emit(
                     {
                         "event": "trained",
@@ -526,14 +535,15 @@ class LiveRunner:
                     }
                 )
             except Exception as exc:  # noqa: BLE001 - keep the live loop alive
-                self._emit(
-                    {
-                        "event": "error",
-                        "stage": "train",
-                        "error": str(exc),
-                        "model": self._ref,
-                    }
-                )
+                if not (self._trainer_stop.is_set() or self.stop_event.is_set()):
+                    self._emit(
+                        {
+                            "event": "error",
+                            "stage": "train",
+                            "error": str(exc),
+                            "model": self._ref,
+                        }
+                    )
             finally:
                 self._training = False
 
@@ -549,7 +559,8 @@ class LiveRunner:
         self._train_event.set()
         self.stop_event.set()
         if self._trainer is not None:
-            self._trainer.join(timeout=self.options.train_timeout)
+            timeout = min(float(self.options.train_timeout), 1.0)
+            self._trainer.join(timeout=timeout)
             self._trainer = None
 
     def stop(self) -> None:
@@ -561,6 +572,7 @@ class LiveRunner:
         self._callback = on_event
         stop = stop_event or self.stop_event
         started = time.monotonic()
+        failed = False
         try:
             series = self._load()
             self._series = series
@@ -675,25 +687,32 @@ class LiveRunner:
             if self.options.retrain and self.options.max_updates:
                 deadline = time.monotonic() + min(30.0, self.options.train_timeout)
                 while (
-                    self._training or self._train_event.is_set()
-                ) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                    (self._training or self._train_event.is_set())
+                    and not stop.is_set()
+                    and time.monotonic() < deadline
+                ):
+                    if stop.wait(0.05):
+                        break
         except Exception as exc:  # noqa: BLE001 - surface a final error event
+            failed = True
             self._emit({"event": "error", "stage": "run", "error": str(exc)})
             raise
         finally:
             self._stop_trainer()
-            self._emit(
-                {
-                    "event": "stopped",
-                    "model": self._ref or str(self.options.model),
-                    "updates": self._updates,
-                    "events": self._events,
-                    "saved": self._last_saved,
-                }
-            )
-            if self.session is not None:
-                self.runtime.finish_session(self.session, status="stopped")
+            status = "error" if failed else "stopped"
+            try:
+                self._emit(
+                    {
+                        "event": "stopped",
+                        "model": self._ref or str(self.options.model),
+                        "updates": self._updates,
+                        "events": self._events,
+                        "saved": self._last_saved,
+                    }
+                )
+            finally:
+                if self.session is not None:
+                    self.runtime.finish_session(self.session, status=status)
 
     # -- convenience -------------------------------------------------------
     @property

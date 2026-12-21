@@ -302,6 +302,165 @@ def test_server_rejects_cross_origin_and_bad_host(live_server):
     connection.close()
 
 
+def test_server_origin_authority_and_missing_host(live_server):
+    server, _store, url = live_server
+    host, port = server.server_address
+    request = urllib.request.Request(
+        url + "/api/version",
+        headers={"Origin": f"http://{host}:{port + 1}"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 403
+    request = urllib.request.Request(
+        url + "/api/version",
+        headers={"Origin": f"https://{host}:{port}"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 403
+    # Exact same-origin is allowed.
+    request = urllib.request.Request(
+        url + "/api/version",
+        headers={"Origin": f"http://{host}:{port}"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    connection.putrequest("GET", "/api/version", skip_host=True)
+    connection.putheader("Origin", f"http://{host}:{port}")
+    connection.endheaders()
+    response = connection.getresponse()
+    assert response.status == 403
+    connection.close()
+
+
+def test_server_rejects_json_nan_and_writes_strict_manifest(live_server, csv_path: Path):
+    _server, store, url = live_server
+    request = urllib.request.Request(
+        url + "/api/forecast",
+        data=b'{"model":"naive","values":[1,2,3],"params":{"alpha":NaN}}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 400
+    client = Client(url)
+    client.train("theta", str(csv_path), horizon=3)
+    manifest_text = (store.path_for("theta") / "manifest.json").read_text(encoding="utf-8")
+    json.loads(
+        manifest_text,
+        parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+    )
+    info = client.show("theta")
+    assert "_path" not in info["manifest"]
+    assert "size" not in info["manifest"]
+
+
+def test_live_client_disconnect_cleans_session(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    path = tmp_path / "live.csv"
+    rows = ["timestamp,sales"] + [f"2026-01-01 {i:02d}:00:00,{100 + i:.2f}" for i in range(30)]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    stream = client.live(
+        "naive",
+        str(path),
+        horizon=2,
+        interval=0.1,
+        retrain=False,
+        save=False,
+        emit="change",
+    )
+    first = next(stream)
+    assert first["event"] == "forecast"
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        running = [
+            session
+            for session in client.ps()
+            if session["mode"] == "live" and session["status"] == "running"
+        ]
+        if running:
+            break
+        time.sleep(0.05)
+    assert running
+    stream.close()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        running = [
+            session
+            for session in client.ps()
+            if session["mode"] == "live" and session["status"] == "running"
+        ]
+        if not running:
+            break
+        time.sleep(0.05)
+    assert not running
+
+
+def test_remote_cli_live_failure_and_catalog_native(live_server, tmp_path: Path, capsys):
+    _server, _store, url = live_server
+    path = tmp_path / "live.csv"
+    path.write_text(
+        "timestamp,sales\n" + "".join(f"2026-01-01 {i:02d}:00:00,{100 + i}\n" for i in range(24)),
+        encoding="utf-8",
+    )
+    from tfa.cli import main
+
+    code = main(["-H", url, "live", "nope-not-real", "-d", str(path), "--json"])
+    assert code == 1
+    capsys.readouterr()
+    assert main(["-H", url, "catalog", "--native", "--json"]) == 0
+    models = json.loads(capsys.readouterr().out)
+    assert models and all(model["backend"] == "builtin" for model in models)
+
+
+def test_remote_create_resolves_relative_train_and_options(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    data = tmp_path / "data.csv"
+    data.write_text(
+        "date,sales\n" + "".join(f"2024-01-{i:02d},{100 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    modelfile = "FROM theta\nHORIZON 3\nTARGET sales\nTRAIN data.csv\n"
+    events = list(client.create("relative", modelfile, base_dir=str(tmp_path), train=True))
+    assert any(event.get("success") for event in events)
+    info = client.show("relative")
+    assert info["manifest"]["state_file"] == "weights.npz"
+    result = client.forecast(
+        "naive",
+        {"values": {"sales": [1, 2, 3, 4, 5, 6]}},
+        horizon=2,
+        evaluate=False,
+        include_history=False,
+    )
+    assert "history" not in result
+    stamped = client.forecast(
+        "naive",
+        {
+            "values": {"sales": [1, 2, 3, 4, 5, 6]},
+            "timestamps": [
+                "2026-01-01T00:00:00",
+                "2026-01-01T01:00:00",
+                "2026-01-01T02:00:00",
+                "2026-01-01T03:00:00",
+                "2026-01-01T04:00:00",
+                "2026-01-01T05:00:00",
+            ],
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert stamped["freq"] == "h"
+    assert "2026-01-01T06:00:00" in str(stamped["forecast"][0]["timestamp"])
+    with pytest.raises(ClientError) as exc:
+        list(client.pull(""))
+    assert "missing field" in str(exc.value)
+
+
 def test_server_rejects_oversized_body(live_server):
     server, _store, _url = live_server
     host, port = server.server_address

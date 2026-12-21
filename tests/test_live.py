@@ -322,6 +322,123 @@ def test_live_runner_stop_cancels_debounced_training(runtime, tmp_path: Path):
     assert "trained" not in kinds[last_forecast + 1 : stopped_index]
 
 
+def test_live_runner_retries_failed_load(runtime, tmp_path: Path, monkeypatch):
+    import tfa.live as live_module
+
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 48)
+    append_thread = _append_rows(path, 1, delay=0.1)
+    real_load = live_module.load_data
+    calls = 0
+
+    def flaky_load(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise DataError("partial write")
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(live_module, "load_data", flaky_load)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.7,
+    )
+    events: list[dict] = []
+    LiveRunner(runtime, options).run(events.append)
+    append_thread.join(timeout=2)
+    assert calls >= 3
+    assert any(event.get("event") == "error" and event.get("stage") == "load" for event in events)
+    assert any(event.get("reason") == "update" for event in events)
+
+
+def test_live_runner_finishes_session_when_stopped_callback_raises(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    session = runtime.new_session("naive", "live", source=str(path))
+    events: list[dict] = []
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "stopped":
+            raise RuntimeError("callback closed")
+
+    runner = LiveRunner(runtime, options, session=session)
+    with pytest.raises(RuntimeError, match="callback closed"):
+        runner.run(callback)
+    assert events[-1]["event"] == "stopped"
+    assert runtime.ps()[0]["status"] == "stopped"
+
+
+def test_live_runner_stop_during_fit_skips_trained(runtime, tmp_path: Path, monkeypatch):
+    from tfa.models.baselines import NaiveEngine
+
+    started = threading.Event()
+    release = threading.Event()
+    original = NaiveEngine.finetune
+
+    def slow_finetune(self, y, **kwargs):
+        started.set()
+        release.wait(timeout=2)
+        return original(self, y, **kwargs)
+
+    monkeypatch.setattr(NaiveEngine, "finetune", slow_finetune)
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 48)
+    append_thread = _append_rows(path, 1, delay=0.1)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=True,
+        save=False,
+        duration=2.0,
+        train_timeout=5.0,
+    )
+    events: list[dict] = []
+    runner = LiveRunner(runtime, options)
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "training":
+            runner.stop()
+
+    def release_later():
+        started.wait(timeout=2)
+        time.sleep(0.2)
+        release.set()
+
+    helper = threading.Thread(target=release_later, daemon=True)
+    helper.start()
+    started_at = time.monotonic()
+    runner.run(callback)
+    elapsed = time.monotonic() - started_at
+    release.set()
+    append_thread.join(timeout=2)
+    helper.join(timeout=2)
+    assert elapsed < 1.5
+    kinds = [event["event"] for event in events]
+    assert kinds[-1] == "stopped"
+    assert "trained" not in kinds
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

@@ -364,13 +364,32 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
             return _payload_frame(payload["data"])
         if "values" in payload:
             values = payload["values"]
-            timestamps = payload.get("timestamps") or payload.get("time") or payload.get("index")
+            timestamps = payload.get("timestamps")
+            if timestamps is None:
+                timestamps = payload.get("time")
+            if timestamps is None:
+                timestamps = payload.get("index")
             target_name = str(payload.get("target") or payload.get("name") or "value")
             if isinstance(values, dict):
-                return pd.DataFrame(values)
+                frame = pd.DataFrame(values)
+                if timestamps is not None:
+                    stamps = list(timestamps)
+                    if len(stamps) != len(frame):
+                        raise DataError(
+                            f"timestamps length ({len(stamps)}) does not match "
+                            f"values length ({len(frame)})"
+                        )
+                    frame.insert(0, payload.get("time_column") or "timestamp", stamps)
+                return frame
             frame = pd.DataFrame({target_name: list(values)})
             if timestamps is not None:
-                frame.insert(0, payload.get("time_column") or "timestamp", list(timestamps))
+                stamps = list(timestamps)
+                if len(stamps) != len(frame):
+                    raise DataError(
+                        f"timestamps length ({len(stamps)}) does not match "
+                        f"values length ({len(frame)})"
+                    )
+                frame.insert(0, payload.get("time_column") or "timestamp", stamps)
             return frame
         try:
             return pd.DataFrame(payload)
@@ -387,10 +406,26 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
     raise DataError(f"unsupported data payload of type {type(payload).__name__}")
 
 
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+
+
 def _download(url: str) -> tuple[bytes, str]:
     request = urllib.request.Request(url, headers={"User-Agent": "tfa/0.1"})
     with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - user supplied
-        return response.read(), response.headers.get_content_type()
+        content_type = response.headers.get_content_type()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = response.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise DataError(
+                    f"download exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit: {url}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks), content_type
 
 
 def _read_source(
@@ -600,6 +635,10 @@ def _normalize(
     if duplicates:
         warnings.append(f"removed {duplicates} duplicate timestamp(s), keeping the last")
 
+    infinite = int(np.isinf(values.to_numpy(dtype=float)).sum())
+    if infinite:
+        values = values.replace([np.inf, -np.inf], np.nan)
+        warnings.append(f"treated {infinite} infinite value(s) as missing")
     missing = int(values.isna().sum().sum())
     effective_fill = "ffill" if market_meta and fill == "interpolate" else fill
     if missing:

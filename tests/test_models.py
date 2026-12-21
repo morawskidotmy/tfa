@@ -88,6 +88,13 @@ def test_predict_requires_fit(name: str):
         engine.predict(3)
 
 
+def test_engine_rejects_unfilled_missing_values():
+    with pytest.raises(ModelError, match="missing or non-finite"):
+        build_engine("theta").fit([1.0, np.nan, 3.0, 4.0, 5.0])
+    with pytest.raises(ModelError, match="missing or non-finite"):
+        build_engine("naive").fit([1.0, 2.0, np.inf, 4.0])
+
+
 def test_too_short_series_rejected():
     for name in ("naive", "theta", "holt_winters"):
         with pytest.raises(ModelError):

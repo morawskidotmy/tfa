@@ -38,12 +38,10 @@ def _as_series(y: Any) -> np.ndarray:
         y = y.to_numpy()
     arr = np.asarray(y, dtype=float).reshape(-1)
     if arr.size and not np.all(np.isfinite(arr)):
-        finite = np.isfinite(arr)
-        if finite.sum() == 0:
-            raise ModelError("series contains no finite values")
-        # Defensive fill; the data layer normally repairs gaps first.
-        idx = np.arange(arr.size)
-        arr[~finite] = np.interp(idx[~finite], idx[finite], arr[finite])
+        raise ModelError(
+            "series contains missing or non-finite values; fill gaps before fitting "
+            "(for example fill='interpolate' or fill='ffill')"
+        )
     return arr
 
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import time
@@ -69,6 +70,7 @@ POLYMARKET_HOSTS = {
 
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_RETRIES = 2
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024
 DEFAULT_LIMIT = 1000
 DEFAULT_CANDIDATES = 3
 MAX_LIMIT = 5000
@@ -482,7 +484,21 @@ def _get_json(
         request = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-                raw = response.read()
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise MarketError(
+                            f"{service} API response exceeds "
+                            f"{MAX_RESPONSE_BYTES // (1024 * 1024)} MB limit for "
+                            f"{_short_url(url)}"
+                        )
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
             text = raw.decode("utf-8", errors="replace")
             if not text.strip():
                 return {}
@@ -665,9 +681,17 @@ def _num(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number:  # NaN
+    if not math.isfinite(number):
         return None
     return number
+
+
+def _first_num(*values: Any) -> float | None:
+    for value in values:
+        number = _num(value)
+        if number is not None:
+            return number
+    return None
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -696,8 +720,14 @@ def _to_datetime(value: Any) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit() and len(text.lstrip("-")) >= 9:
+            value = float(text)
     if isinstance(value, (int, float)):
         seconds = float(value)
+        if not math.isfinite(seconds):
+            return None
         if abs(seconds) > 1e11:
             seconds /= 1000.0
         try:
@@ -769,17 +799,21 @@ def _market_active(market: dict[str, Any]) -> bool:
 
 def _market_rank(market: dict[str, Any]) -> tuple[int, float, float]:
     volume = (
-        _num(market.get("volume"))
-        or _num(market.get("volume_fp"))
-        or _num(market.get("volume24hr"))
-        or _num(market.get("volume_24h_fp"))
+        _first_num(
+            market.get("volume"),
+            market.get("volume_fp"),
+            market.get("volume24hr"),
+            market.get("volume_24h_fp"),
+        )
         or 0.0
     )
     liquidity = (
-        _num(market.get("liquidity"))
-        or _num(market.get("liquidityNum"))
-        or _num(market.get("open_interest"))
-        or _num(market.get("open_interest_fp"))
+        _first_num(
+            market.get("liquidity"),
+            market.get("liquidityNum"),
+            market.get("open_interest"),
+            market.get("open_interest_fp"),
+        )
         or 0.0
     )
     return (1 if _market_active(market) else 0, volume, liquidity)
@@ -1055,10 +1089,10 @@ def _resolve_kalshi(ref: MarketRef, *, timeout: float, retries: int) -> Market:
         status=status,
         open_time=open_time,
         close_time=close_time,
-        volume=_num(market_obj.get("volume")) or _num(market_obj.get("volume_fp")),
+        volume=_first_num(market_obj.get("volume"), market_obj.get("volume_fp")),
         liquidity=_num(market_obj.get("liquidity")),
-        open_interest=(
-            _num(market_obj.get("open_interest")) or _num(market_obj.get("open_interest_fp"))
+        open_interest=_first_num(
+            market_obj.get("open_interest"), market_obj.get("open_interest_fp")
         ),
         meta=meta,
     )
@@ -1115,10 +1149,10 @@ def _candle_frame(candles: list[Any]) -> pd.DataFrame:
         if price is None:
             continue
         row: dict[str, Any] = {"timestamp": stamp, "price": min(1.0, max(0.0, price))}
-        volume = _num(candle.get("volume")) or _num(candle.get("volume_fp"))
+        volume = _first_num(candle.get("volume"), candle.get("volume_fp"))
         if volume is not None:
             row["volume"] = volume
-        interest = _num(candle.get("open_interest")) or _num(candle.get("open_interest_fp"))
+        interest = _first_num(candle.get("open_interest"), candle.get("open_interest_fp"))
         if interest is not None:
             row["open_interest"] = interest
         if bid is not None:
@@ -1156,9 +1190,7 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
         )
         if price is None:
             continue
-        volume = (
-            _num(trade.get("count")) or _num(trade.get("count_fp")) or _num(trade.get("volume"))
-        )
+        volume = _first_num(trade.get("count"), trade.get("count_fp"), trade.get("volume"))
         rows.append({"timestamp": stamp, "price": price, "volume": volume})
     if not rows:
         return pd.DataFrame()
@@ -1459,10 +1491,10 @@ def _perp_candle_frame(candles: list[Any]) -> pd.DataFrame:
         if price is None:
             continue
         row: dict[str, Any] = {"timestamp": stamp, "price": price}
-        volume = _num(candle.get("volume")) or _num(candle.get("volume_fp"))
+        volume = _first_num(candle.get("volume"), candle.get("volume_fp"))
         if volume is not None:
             row["volume"] = volume
-        interest = _num(candle.get("open_interest")) or _num(candle.get("open_interest_fp"))
+        interest = _first_num(candle.get("open_interest"), candle.get("open_interest_fp"))
         if interest is not None:
             row["open_interest"] = interest
         if bid is not None:
@@ -1498,9 +1530,7 @@ def _perp_history_frame(trades: list[Any]) -> pd.DataFrame:
         )
         if price is None:
             continue
-        volume = (
-            _num(trade.get("count")) or _num(trade.get("count_fp")) or _num(trade.get("volume"))
-        )
+        volume = _first_num(trade.get("count"), trade.get("count_fp"), trade.get("volume"))
         rows.append({"timestamp": stamp, "price": price, "volume": volume})
     if not rows:
         return pd.DataFrame()

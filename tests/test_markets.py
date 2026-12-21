@@ -958,13 +958,19 @@ def test_malformed_json_is_reported(monkeypatch):
     seen = {}
 
     class Response:
+        def __init__(self):
+            self.sent = False
+
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, size=-1):
+            if self.sent:
+                return b""
+            self.sent = True
             return b"<html>not json</html>"
 
     def fake_urlopen(request, timeout=None):
@@ -1112,6 +1118,26 @@ def test_close_price_accepts_zero_probability():
     )
     assert len(frame) == 1
     assert frame["price"].iloc[0] == 0.0
+
+
+def test_market_numeric_helpers_handle_edge_values():
+    assert markets._num("inf") is None
+    assert markets._num("-Infinity") is None
+    assert markets._num("NaN") is None
+    stamp = markets._to_datetime("1700000000")
+    assert stamp is not None
+    assert (stamp.year, stamp.month, stamp.day) == (2023, 11, 14)
+    frame = markets._candle_frame(
+        [
+            {
+                "end_period_ts": 1733086400,
+                "price": {"close_dollars": "0.5000"},
+                "volume": "0",
+                "volume_fp": "99",
+            }
+        ]
+    )
+    assert frame["volume"].iloc[0] == 0.0
 
 
 def test_kalshi_candidate_event_url_returns_all_active_contracts(monkeypatch):

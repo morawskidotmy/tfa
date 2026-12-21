@@ -83,7 +83,12 @@ class Client:
             response = urllib.request.urlopen(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
-            raise ClientError(raw or str(exc)) from exc
+            try:
+                parsed = json.loads(raw)
+                message = parsed.get("error", raw)
+            except json.JSONDecodeError:
+                message = raw
+            raise ClientError(f"{exc.code} {exc.reason}: {message}") from exc
         except urllib.error.URLError as exc:
             raise ClientError(
                 f"cannot reach tfa at {self.base} ({exc.reason}). "
@@ -117,7 +122,13 @@ class Client:
     def ps(self) -> list[dict[str, Any]]:
         return self._request("GET", "/api/ps").get("models", [])
 
-    def catalog(self, query: str = "", family: str | None = None, backend: str | None = None):
+    def catalog(
+        self,
+        query: str = "",
+        family: str | None = None,
+        backend: str | None = None,
+        native: bool = False,
+    ):
         from urllib.parse import urlencode
 
         params = {}
@@ -127,6 +138,8 @@ class Client:
             params["family"] = family
         if backend:
             params["backend"] = backend
+        if native:
+            params["native"] = "1"
         suffix = f"?{urlencode(params)}" if params else ""
         return self._request("GET", f"/api/catalog{suffix}").get("models", [])
 
@@ -151,6 +164,8 @@ class Client:
         options = dict(kwargs)
         if "evaluate_" in options and "evaluate" not in options:
             options["evaluate"] = options.pop("evaluate_")
+        if "include_history" in options and "history" not in options:
+            options["history"] = options.pop("include_history")
         return options
 
     def forecast(self, model: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:

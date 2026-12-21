@@ -239,6 +239,31 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_dict_values_with_timestamps_keep_dates():
+    stamps = pd.date_range("2024-01-01", periods=4, freq="D")
+    series = load_data(values={"sales": [1.0, 2.0, 3.0, 4.0]}, timestamps=stamps)
+    assert isinstance(series.index, pd.DatetimeIndex)
+    assert series.freq == "D"
+    assert series.targets == ["sales"]
+    with pytest.raises(DataError, match="timestamps length"):
+        load_data(values={"sales": [1.0, 2.0]}, timestamps=stamps)
+
+
+def test_infinite_values_are_treated_as_missing(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=4, freq="D"),
+            "sales": [1.0, np.inf, -np.inf, 4.0],
+        }
+    )
+    path = tmp_path / "inf.csv"
+    frame.to_csv(path, index=False)
+    series = load_data(path)
+    assert np.all(np.isfinite(series.values()))
+    assert series.values().tolist() == pytest.approx([1.0, 2.0, 3.0, 4.0])
+    assert any("infinite" in warning for warning in series.warnings)
+
+
 def test_duplicate_timestamps_keep_last(tmp_path: Path):
     frame = pd.DataFrame(
         {

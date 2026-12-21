@@ -308,6 +308,7 @@ def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
             params=params or None,
             force=args.force,
             train=not args.no_train,
+            base_dir=str(path.parent),
         ):
             if args.json:
                 sys.stdout.write(json_dumps(event) + "\n")
@@ -508,7 +509,7 @@ def cmd_cp(args, client: Client | None, runtime: Runtime | None) -> int:
 
 def cmd_catalog(args, client: Client | None, runtime: Runtime | None) -> int:
     if client is not None:
-        models = client.catalog(args.search or "", args.family, args.backend)
+        models = client.catalog(args.search or "", args.family, args.backend, native=args.native)
     else:
         entries = catalog.search(args.search or "", args.family, args.backend)
         if args.native:
@@ -604,6 +605,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
 
     wrapped = _market_source(args.data, args)
     if client is not None:
+        failed = False
         try:
             for event in client.live(
                 args.model,
@@ -625,9 +627,11 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
                 duration=args.duration,
             ):
                 render(event)
+                if event.get("event") == "error" and event.get("stage") == "run":
+                    failed = True
         except KeyboardInterrupt:
             console.print(Text("stopped", style="dim"))
-        return 0
+        return 1 if failed else 0
 
     assert runtime is not None
     source = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
