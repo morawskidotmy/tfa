@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from . import config
+from .jsonutil import dumps as json_dumps
 
 
 class ClientError(RuntimeError):
@@ -32,7 +33,7 @@ class Client:
         data = None
         headers = {"Accept": "application/json"}
         if payload is not None:
-            data = json.dumps(payload, default=str).encode("utf-8")
+            data = json_dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
             self.base + path, data=data, headers=headers, method=method
@@ -71,7 +72,7 @@ class Client:
         timeout: float | None = None,
         raise_on_error: bool = True,
     ) -> Iterator[dict[str, Any]]:
-        data = json.dumps(payload, default=str).encode("utf-8")
+        data = json_dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             self.base + path,
             data=data,
@@ -145,8 +146,15 @@ class Client:
     def copy(self, source: str, destination: str) -> dict[str, Any]:
         return self._request("POST", "/api/copy", {"source": source, "destination": destination})
 
+    @staticmethod
+    def _normalize_options(kwargs: dict[str, Any]) -> dict[str, Any]:
+        options = dict(kwargs)
+        if "evaluate_" in options and "evaluate" not in options:
+            options["evaluate"] = options.pop("evaluate_")
+        return options
+
     def forecast(self, model: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:
-        body = {"model": model, **kwargs}
+        body = {"model": model, **self._normalize_options(kwargs)}
         if data is not None:
             if isinstance(data, dict):
                 body.update(data)
@@ -155,7 +163,7 @@ class Client:
         return self._request("POST", "/api/forecast", body)
 
     def train(self, model: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:
-        body = {"model": model, **kwargs}
+        body = {"model": model, **self._normalize_options(kwargs)}
         if data is not None:
             if isinstance(data, dict):
                 body.update(data)

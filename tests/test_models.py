@@ -179,6 +179,27 @@ def test_sarima_captures_seasonality(seasonal_y: np.ndarray):
     assert fc.std() > 1.0
 
 
+def test_sarima_recursive_seasonal_forecast_beyond_one_season():
+    m = 4
+    seasonal = np.tile([0.0, 10.0, 0.0, 10.0], 20)
+    y = np.arange(seasonal.size, dtype=float) + seasonal
+    engine = build_engine(
+        "sarima",
+        {"seasonality": m, "p": 0, "d": 0, "q": 0, "seasonal_d": 1},
+    ).fit(y)
+    fc = engine.predict(2 * m).mean
+    # Every step continues the linear trend; the second season must build on
+    # the first season's forecast, not repeat the observed tail.
+    assert fc[m] - fc[0] == pytest.approx(m, abs=0.5)
+    assert fc[-1] > fc[m - 1] + 2.0
+
+
+def test_sarima_rejects_disabled_seasonal_difference(seasonal_y: np.ndarray):
+    engine = build_engine("sarima", {"seasonality": 12, "seasonal_d": 0})
+    with pytest.raises(ModelError, match="seasonal_d"):
+        engine.fit(seasonal_y)
+
+
 def test_prophet_tracks_trend(seasonal_y: np.ndarray):
     engine = build_engine("prophet", {"seasonality": 12}).fit(seasonal_y)
     fc = engine.predict(24).mean

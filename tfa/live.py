@@ -476,6 +476,8 @@ class LiveRunner:
                 remaining = self.options.retrain_interval - (time.monotonic() - self._last_train)
                 if remaining > 0 and self.stop_event.wait(remaining):
                     break
+            if self._trainer_stop.is_set() or self.stop_event.is_set():
+                break
             with self._state_lock:
                 engine = self._engine.clone() if self._engine is not None else None
                 series = self._series
@@ -501,6 +503,8 @@ class LiveRunner:
                 else:
                     engine.fit(y)
                     result = {"engine": engine.name, "epochs": 0, "loss": None}
+                if self._trainer_stop.is_set() or self.stop_event.is_set():
+                    break
                 with self._state_lock:
                     if generation <= self._generation:
                         self._engine = engine
@@ -543,6 +547,7 @@ class LiveRunner:
     def _stop_trainer(self) -> None:
         self._trainer_stop.set()
         self._train_event.set()
+        self.stop_event.set()
         if self._trainer is not None:
             self._trainer.join(timeout=self.options.train_timeout)
             self._trainer = None

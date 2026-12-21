@@ -1099,6 +1099,21 @@ def test_cli_data_market_smoke(monkeypatch, tmp_path, capsys):
     assert payload["targets"] == ["price"]
 
 
+def test_close_price_accepts_zero_probability():
+    assert markets._close_price({"close_dollars": "0.0000"}) == 0.0
+    assert markets._close_price({"close_dollars": 0, "close": 50}) == 0.0
+    frame = markets._candle_frame(
+        [
+            {
+                "end_period_ts": 1733086400,
+                "price": {"close_dollars": "0.0000"},
+            }
+        ]
+    )
+    assert len(frame) == 1
+    assert frame["price"].iloc[0] == 0.0
+
+
 def test_kalshi_candidate_event_url_returns_all_active_contracts(monkeypatch):
     recorder = install_http(monkeypatch, kalshi_handler)
     result = markets.fetch(KALSHI_CANDIDATE_EVENT_URL, limit=20, candidates="all")

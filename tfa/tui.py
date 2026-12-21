@@ -478,7 +478,7 @@ class TFAApp(App):
     @work(thread=True, exclusive=True)
     def _pull_worker(self, model_id: str) -> None:
         try:
-            for event in self.runtime.pull(model_id, force=True):
+            for event in self.runtime.pull(model_id, force=False):
                 status = event.get("status") or event.get("warning") or event.get("error")
                 if status:
                     self.call_from_thread(self._log, Text(str(status), style="dim"))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import http.client
+import json
 import threading
 import time
 import urllib.error
@@ -196,6 +198,7 @@ def test_ps_during_live_session(live_server, tmp_path: Path):
     rows = ["timestamp,sales"] + [f"2026-01-01 {i:02d}:00:00,{100 + i:.2f}" for i in range(30)]
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     events: list[dict] = []
+    ready = threading.Event()
     finished = threading.Event()
 
     def consume():
@@ -204,6 +207,8 @@ def test_ps_during_live_session(live_server, tmp_path: Path):
                 "naive", str(path), horizon=2, interval=0.2, max_updates=1, retrain=False
             ):
                 events.append(event)
+                if event.get("event") in {"forecast", "ready"}:
+                    ready.set()
         finally:
             finished.set()
 
@@ -213,11 +218,12 @@ def test_ps_during_live_session(live_server, tmp_path: Path):
     sessions = []
     while time.time() < deadline:
         sessions = client.ps()
-        if sessions:
+        if sessions and ready.is_set():
             break
         time.sleep(0.05)
     assert sessions
     assert sessions[0]["mode"] == "live"
+    assert ready.wait(timeout=5)
     with path.open("a", encoding="utf-8") as handle:
         handle.write("2026-01-02 06:00:00,131.0\n")
     assert finished.wait(timeout=10)
@@ -260,6 +266,78 @@ def test_options_and_404(live_server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(request, timeout=5)
     assert exc.value.code == 404
+
+
+def test_streaming_validation_returns_json_error(live_server):
+    _server, _store, url = live_server
+    for path, payload in (("/api/pull", {}), ("/api/create", {"name": "empty"})):
+        request = urllib.request.Request(
+            url + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+        body = json.loads(exc.value.read().decode("utf-8"))
+        assert "error" in body
+
+
+def test_server_rejects_cross_origin_and_bad_host(live_server):
+    server, _store, url = live_server
+    host, port = server.server_address
+    request = urllib.request.Request(
+        url + "/api/version", headers={"Origin": "https://evil.example"}
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 403
+    with urllib.request.urlopen(url + "/api/version", timeout=5) as response:
+        assert "Access-Control-Allow-Origin" not in response.headers
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    connection.request("GET", "/api/version", headers={"Host": "evil.example"})
+    response = connection.getresponse()
+    assert response.status == 403
+    connection.close()
+
+
+def test_server_rejects_oversized_body(live_server):
+    server, _store, _url = live_server
+    host, port = server.server_address
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    connection.putrequest("POST", "/api/forecast")
+    connection.putheader("Content-Length", str(10 * 1024 * 1024 + 1))
+    connection.endheaders()
+    response = connection.getresponse()
+    assert response.status == 413
+    connection.close()
+
+
+def test_remote_forecast_no_eval_and_json_safety(live_server, csv_path: Path, capsys):
+    _server, _store, url = live_server
+    client = Client(url)
+    result = client.forecast("theta", str(csv_path), horizon=2, evaluate_=False)
+    assert result["metrics"] == {}
+    from tfa.cli import main
+
+    assert main(["-H", url, "run", "theta", "-d", str(csv_path), "--no-eval", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["metrics"] == {}
+    csv = "t,v\n2024-01-01,1\n2024-01-02,\n2024-01-03,3\n"
+    info = client.inspect({"csv": csv}, fill="none")
+    assert info["missing"] >= 1
+    assert "NaN" not in json.dumps(info)
+    request = urllib.request.Request(
+        url + "/api/inspect",
+        data=json.dumps({"csv": csv, "fill": "none"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        raw = response.read().decode("utf-8")
+    strict = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    assert strict["missing"] >= 1
 
 
 def test_duplicate_server_create(live_server):

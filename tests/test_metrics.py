@@ -54,6 +54,18 @@ def test_evaluate_contains_expected_keys():
     assert all(math.isfinite(value) for value in metrics.values())
 
 
+def test_evaluate_mase_uses_training_scale_only():
+    y_train = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    y_true = np.array([10.0, 20.0])
+    y_pred = np.array([12.0, 18.0])
+    metrics = evaluate(y_train, y_true, y_pred, seasonality=1)
+    assert metrics["mae"] == pytest.approx(2.0)
+    assert metrics["mase"] == pytest.approx(2.0)
+    # Changing holdout actuals must not change the denominator for the same error.
+    bigger = evaluate(y_train, np.array([1000.0, 2000.0]), np.array([1002.0, 1998.0]), 1)
+    assert bigger["mase"] == pytest.approx(2.0)
+
+
 def test_clean_metrics_drops_non_finite():
     cleaned = clean_metrics({"a": 1.23456789, "b": float("nan"), "c": float("inf")})
     assert cleaned == {"a": 1.234568}

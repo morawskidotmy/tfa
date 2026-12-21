@@ -288,6 +288,40 @@ def test_live_runner_initial_only_duration(runtime, tmp_path: Path):
     assert not any(event["event"] == "feedback" for event in events)
 
 
+def test_live_runner_stop_cancels_debounced_training(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 48)
+    append_thread = _append_rows(path, 2, delay=0.25)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=True,
+        retrain_interval=5.0,
+        save=False,
+        max_updates=2,
+        train_timeout=2.0,
+    )
+    events: list[dict] = []
+    started = time.monotonic()
+    LiveRunner(runtime, options).run(events.append)
+    elapsed = time.monotonic() - started
+    append_thread.join(timeout=2)
+    assert elapsed < 1.5
+    kinds = [event["event"] for event in events]
+    assert kinds[-1] == "stopped"
+    # The first update trains immediately; the second is still debouncing when
+    # the run stops and must not train after ``stopped``.
+    assert kinds.count("trained") == 1
+    stopped_index = kinds.index("stopped")
+    assert "training" not in kinds[stopped_index:]
+    last_forecast = max(i for i, kind in enumerate(kinds) if kind == "forecast")
+    assert "training" not in kinds[last_forecast + 1 : stopped_index]
+    assert "trained" not in kinds[last_forecast + 1 : stopped_index]
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

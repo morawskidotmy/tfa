@@ -7,7 +7,7 @@ import math
 import numpy as np
 from scipy.optimize import minimize
 
-from .base import BaseEngine
+from .base import BaseEngine, ModelError
 from .utils import infer_seasonality
 
 _PENALTY = 1e7
@@ -310,6 +310,8 @@ class SARIMAEngine(ARIMAEngine):
             m = 1
         self.seasonality_ = int(m)
         D = int(self.params.get("seasonal_d", 1) or 0)
+        if m > 1 and not D:
+            raise ModelError("sarima: seasonal_d must be at least 1 when seasonality > 1")
         if m > 1 and D:
             if y.size <= m + 3:
                 m = 1
@@ -330,10 +332,15 @@ class SARIMAEngine(ARIMAEngine):
         self.fitted_ = self._in_sample_w(y)
 
     def _predict(self, horizon: int) -> np.ndarray:
-        base = self._forecast_arma(horizon)
+        out = self._forecast_arma(horizon)
         if self.seasonality_ > 1 and self.seasonal_tail_.size:
-            base = base + np.resize(self.seasonal_tail_, horizon)
-        return base
+            m = int(self.seasonality_)
+            tail = self.seasonal_tail_
+            first = min(m, horizon)
+            out[:first] += tail[:first]
+            for h in range(m, horizon):
+                out[h] += out[h - m]
+        return out
 
     def _sigma(self, horizon: int) -> np.ndarray:
         base = super()._sigma(horizon)

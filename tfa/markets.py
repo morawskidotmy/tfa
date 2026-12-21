@@ -745,7 +745,7 @@ def _close_price(obj: Any, *, cents: bool = True) -> float | None:
             ("last", True),
         ):
             number = _num(obj.get(key))
-            if number is not None and number > 0:
+            if number is not None:
                 value = number
                 cents = cents and key_is_cents
                 break

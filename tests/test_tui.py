@@ -79,6 +79,30 @@ async def test_tui_train_button(tmp_path: Path, monkeypatch):
         assert models.row_count >= 1
 
 
+@pytest.mark.asyncio
+async def test_tui_pull_does_not_force_overwrite(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source="", default_model="auto")
+    calls: list[tuple[str, bool]] = []
+
+    def fake_pull(model_id: str, force: bool = False):
+        calls.append((model_id, force))
+        yield {"status": "already present", "model": model_id, "success": True}
+
+    app.runtime.pull = fake_pull
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        table = app.query_one("#catalog-table", DataTable)
+        table.move_cursor(row=0)
+        app._pull_selected()
+        for _ in range(30):
+            await pilot.pause(0.05)
+            if calls:
+                break
+    assert calls
+    assert calls[0][1] is False
+
+
 def _live_event() -> dict:
     history = {
         "timestamps": [

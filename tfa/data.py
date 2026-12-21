@@ -469,18 +469,19 @@ def _read_source(
             f"Tip: pass a CSV/JSON file, a URL, or inline CSV via --data"
         )
     suffix = path.suffix.lower()
+    resolved = str(path.resolve())
     if suffix in {".parquet", ".pq"}:
         try:
-            return pd.read_parquet(path), str(path), suffix
+            return pd.read_parquet(path), resolved, suffix
         except ImportError as exc:
             raise DataError("parquet support needs pyarrow: uv pip install 'tfa[parquet]'") from exc
     if suffix in {".xlsx", ".xls"}:
         try:
-            return pd.read_excel(path), str(path), suffix
+            return pd.read_excel(path), resolved, suffix
         except ImportError as exc:
             raise DataError("Excel support needs openpyxl: uv pip install 'tfa[excel]'") from exc
     text = path.read_text(encoding="utf-8-sig", errors="replace")
-    return _read_text(text, suffix, delimiter), str(path), suffix
+    return _read_text(text, suffix, delimiter), resolved, suffix
 
 
 def _read_text(text: str, suffix: str, delimiter: str | None) -> pd.DataFrame:
@@ -607,21 +608,31 @@ def _normalize(
         elif effective_fill == "zero":
             values = values.fillna(0.0)
         elif effective_fill == "ffill":
-            values = values.ffill().bfill()
+            values = values.ffill()
         elif effective_fill == "none":
             warnings.append(f"{missing} missing value(s) left in place")
         else:
             try:
                 if isinstance(values.index, pd.DatetimeIndex):
-                    values = values.interpolate(method="time", limit_direction="both")
+                    values = values.interpolate(method="time", limit_direction="forward")
                 else:
-                    values = values.interpolate(method="linear", limit_direction="both")
-                values = values.bfill().ffill()
+                    values = values.interpolate(method="linear", limit_direction="forward")
             except (ValueError, TypeError):
-                values = values.ffill().bfill()
-        filled = int(values.isna().sum().sum())
+                values = values.ffill()
+        remaining = int(values.isna().sum().sum())
+        if effective_fill in {"ffill", "interpolate"}:
+            leading = values.isna().any(axis=1)
+            if leading.any():
+                dropped = int(leading.sum())
+                values = values.loc[~leading]
+                warnings.append(
+                    f"dropped {dropped} row(s) with missing values that cannot be "
+                    "filled from the past"
+                )
         if missing and effective_fill != "none":
-            warnings.append(f"filled {missing - filled} missing value(s) using '{effective_fill}'")
+            warnings.append(
+                f"filled {missing - remaining} missing value(s) using '{effective_fill}'"
+            )
     if values.empty:
         raise DataError("no rows left after cleaning missing values")
 
@@ -637,7 +648,7 @@ def _normalize(
             values = (
                 values.resample(normalized)
                 .mean()
-                .interpolate(method="time", limit_direction="both")
+                .interpolate(method="time", limit_direction="forward")
             )
             warnings.append(f"resampled to {normalized}")
         except (ValueError, TypeError) as exc:

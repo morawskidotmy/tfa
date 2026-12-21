@@ -198,6 +198,47 @@ def test_missing_policies(tmp_path: Path):
     assert untouched.frame.isna().any().any()
 
 
+def test_missing_values_never_backfilled_from_future(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=5, freq="D"),
+            "sales": [np.nan, np.nan, 3.0, 4.0, 5.0],
+        }
+    )
+    path = tmp_path / "leading.csv"
+    frame.to_csv(path, index=False)
+    for fill in ("interpolate", "ffill"):
+        series = load_data(path, fill=fill)
+        assert series.n == 3
+        assert series.values().tolist() == [3.0, 4.0, 5.0]
+        assert any("dropped" in warning for warning in series.warnings)
+
+    trailing = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=4, freq="D"),
+            "sales": [1.0, 2.0, np.nan, np.nan],
+        }
+    )
+    trailing_path = tmp_path / "trailing.csv"
+    trailing.to_csv(trailing_path, index=False)
+    for fill in ("interpolate", "ffill"):
+        series = load_data(trailing_path, fill=fill)
+        # Trailing gaps may carry the last known value forward (never backward).
+        assert series.values().tolist() == [1.0, 2.0, 2.0, 2.0]
+
+    multi = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=4, freq="D"),
+            "a": [1.0, 2.0, 3.0, 4.0],
+            "b": [np.nan, np.nan, 0.5, 0.6],
+        }
+    )
+    series = load_data(multi, target="a,b")
+    assert series.n == 2
+    assert series.frame["a"].tolist() == [3.0, 4.0]
+    assert series.frame["b"].tolist() == [0.5, 0.6]
+
+
 def test_duplicate_timestamps_keep_last(tmp_path: Path):
     frame = pd.DataFrame(
         {

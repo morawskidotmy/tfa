@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import math
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -18,6 +18,7 @@ from rich.text import Text
 from . import __version__, catalog, config, markets
 from .client import Client, ClientError
 from .data import DataError
+from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
 from .models.base import ModelError
 from .render import human_number, live_event, metrics_line, print_forecast, print_train
@@ -175,12 +176,15 @@ def parse_params(pairs: list[str]) -> dict[str, Any]:
                     value = float(raw)
                 except ValueError:
                     value = raw.strip("\"'")
+                else:
+                    if not math.isfinite(value):
+                        raise ValueError(f"--param {key} must be a finite number")
         params[key] = value
     return params
 
 
 def _json_print(payload: Any) -> None:
-    sys.stdout.write(json.dumps(payload, indent=2, default=str) + "\n")
+    sys.stdout.write(json_dumps(payload, indent=2) + "\n")
 
 
 def _clean_manifest(manifest: dict[str, Any], *, keep_state: bool = False) -> dict[str, Any]:
@@ -306,7 +310,7 @@ def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
             train=not args.no_train,
         ):
             if args.json:
-                sys.stdout.write(json.dumps(event, default=str) + "\n")
+                sys.stdout.write(json_dumps(event) + "\n")
             else:
                 _render_status(event)
     else:
@@ -347,7 +351,7 @@ def cmd_pull(args, client: Client | None, runtime: Runtime | None) -> int:
     assert events is not None
     for event in events:
         if args.json:
-            sys.stdout.write(json.dumps(event, default=str) + "\n")
+            sys.stdout.write(json_dumps(event) + "\n")
         else:
             _render_status(event)
     return 0
@@ -594,7 +598,7 @@ def cmd_data(args, client: Client | None, runtime: Runtime | None) -> int:
 
 def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     if args.json:
-        render = lambda event: sys.stdout.write(json.dumps(event, default=str) + "\n")  # noqa: E731
+        render = lambda event: sys.stdout.write(json_dumps(event) + "\n")  # noqa: E731
     else:
         render = lambda event: live_event(console, event, verbose=args.verbose)  # noqa: E731
 

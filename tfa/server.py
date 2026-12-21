@@ -20,6 +20,7 @@ Endpoints::
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import sys
 import traceback
@@ -29,9 +30,36 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, catalog, config
+from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
 from .runtime import Runtime
 from .store import ModelStore
+
+MAX_BODY_BYTES = 10 * 1024 * 1024
+
+
+class PayloadTooLarge(ValueError):
+    pass
+
+
+def _host_name(header: str) -> str:
+    text = header.strip()
+    if text.startswith("["):
+        end = text.find("]")
+        return text[1:end].lower() if end > 0 else text.lower()
+    if text.count(":") == 1:
+        return text.rsplit(":", 1)[0].lower()
+    return text.lower()
+
+
+def _is_loopback(host: str) -> bool:
+    name = _host_name(host)
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
 
 
 def _compact(value: Any, limit: int = 200) -> str:
@@ -53,18 +81,14 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _headers(self, status: int, content_type: str) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Connection", "close")
         self.end_headers()
 
     def _json(self, payload: Any, status: int = 200) -> None:
-        body = json.dumps(payload, default=str).encode("utf-8")
+        body = json_dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -72,8 +96,31 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _error(self, message: str, status: int = 400) -> None:
         self._json({"error": message}, status=status)
 
+    def _allowed(self) -> bool:
+        host = self.headers.get("Host", "")
+        if host:
+            bind_host = getattr(self.server, "bind_host", "")
+            if bind_host and _is_loopback(bind_host) and not _is_loopback(host):
+                self._error("invalid Host header", 403)
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed = urlparse(origin)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                    self._error("cross-origin requests are not allowed", 403)
+                    return False
+                if parsed.hostname.lower() != _host_name(host):
+                    self._error("cross-origin requests are not allowed", 403)
+                    return False
+        return True
+
     def _body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length header") from exc
+        if length > MAX_BODY_BYTES:
+            raise PayloadTooLarge(f"request body exceeds {MAX_BODY_BYTES} bytes")
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
@@ -94,17 +141,30 @@ class TFAHandler(BaseHTTPRequestHandler):
                 if isinstance(event, bytes):
                     line = event
                 else:
-                    line = json.dumps(event, default=str).encode("utf-8")
+                    line = json_dumps(event).encode("utf-8")
                 self.wfile.write(line + b"\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             return
+        except Exception as exc:  # noqa: BLE001 - headers are already committed
+            if self.verbose:
+                traceback.print_exc()
+            try:
+                error = json_dumps({"error": str(exc), "success": False}).encode("utf-8")
+                self.wfile.write(error + b"\n")
+                self.wfile.flush()
+            except OSError:
+                pass
 
     # -- routing -----------------------------------------------------------
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._allowed():
+            return
         self._headers(204, "text/plain")
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._allowed():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         try:
@@ -134,16 +194,22 @@ class TFAHandler(BaseHTTPRequestHandler):
             self._error(str(exc), 500)
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._allowed():
+            return
         try:
             body = self._body()
             name = body.get("name") or body.get("model")
             if not name:
                 raise ValueError("name is required")
             self._json({"status": "deleted", "model": self.runtime.delete(name)})
+        except PayloadTooLarge as exc:
+            self._error(str(exc), 413)
         except Exception as exc:  # noqa: BLE001
             self._error(str(exc), 400)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._allowed():
+            return
         path = urlparse(self.path).path
         try:
             body = self._body()
@@ -152,8 +218,12 @@ class TFAHandler(BaseHTTPRequestHandler):
             elif path == "/api/tags":
                 self._json({"models": self._tags()})
             elif path == "/api/pull":
+                self._required(body, "name", "model")
                 self._stream(self._pull(body))
             elif path == "/api/create":
+                self._required(body, "name")
+                if not (body.get("modelfile") or body.get("modelfile_text")):
+                    raise ValueError("modelfile text is required")
                 self._stream(self._create(body))
             elif path == "/api/delete":
                 name = self._required(body, "name", "model")
@@ -174,6 +244,8 @@ class TFAHandler(BaseHTTPRequestHandler):
                 self._live(body)
             else:
                 self._error(f"unknown endpoint {path}", 404)
+        except PayloadTooLarge as exc:
+            self._error(str(exc), 413)
         except KeyError as exc:
             self._error(f"missing field: {exc}", 400)
         except (ValueError, TypeError) as exc:
@@ -313,7 +385,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 horizon=body.get("horizon"),
                 params=body.get("params") or None,
                 fit=bool(body.get("fit", True)),
-                evaluate_=bool(body.get("evaluate", True)),
+                evaluate_=bool(body.get("evaluate", body.get("evaluate_", True))),
                 save=bool(body.get("save", False)),
                 fill=body.get("fill", "interpolate"),
                 freq=body.get("freq"),
@@ -423,7 +495,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             if disconnected:
                 return
             try:
-                self.wfile.write(json.dumps(event, default=str).encode("utf-8") + b"\n")
+                self.wfile.write(json_dumps(event).encode("utf-8") + b"\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 disconnected = True
@@ -448,6 +520,7 @@ class TFAServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, store: ModelStore | None = None, verbose: bool = False):
+        self.bind_host = str(address[0])
         self.runtime = Runtime(store)
         handler = type(
             "BoundTFAHandler", (TFAHandler,), {"runtime": self.runtime, "verbose": verbose}

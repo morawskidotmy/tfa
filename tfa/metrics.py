@@ -81,7 +81,7 @@ def evaluate(y_train, y_true, y_pred, seasonality: int = 1) -> dict[str, float]:
     if n == 0:
         return {}
     y_true, y_pred = y_true[:n], y_pred[:n]
-    scale_source = np.concatenate([y_train, y_true]) if y_train.size else y_true
+    scale_source = y_train if y_train.size else y_true
     return {
         "mae": mae(y_true, y_pred),
         "rmse": rmse(y_true, y_pred),
