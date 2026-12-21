@@ -128,6 +128,12 @@ def _market_persist_options(series: SeriesData) -> dict[str, Any] | None:
     return options or None
 
 
+def _market_series_requested(data: Any) -> bool:
+    if isinstance(data, dict):
+        return data.get("series") is not None or data.get("market_series") is not None
+    return False
+
+
 def _canonical_targets(series: SeriesData, target: str | None) -> str | None:
     if target is None:
         return None
@@ -150,8 +156,8 @@ MAX_HORIZON = 10000
 MAX_EPOCHS = 100000
 MAX_CHANGEPOINTS = 50
 MAX_LAGS = 1024
-MAX_HIDDEN_LAYERS = 8
-MAX_HIDDEN_WIDTH = 1024
+MAX_HIDDEN_LAYERS = 4
+MAX_HIDDEN_WIDTH = 512
 MAX_BATCH_SIZE = 100000
 MAX_FOURIER = 50
 MAX_SEASONALITY = 10000
@@ -265,7 +271,7 @@ def _validate_limits(params: dict[str, Any] | None) -> None:
         if params.get(key) is not None:
             _strict_int(params[key], f"params.{key}", minimum=-1, maximum=10)
     if params.get("seasonal_d") is not None:
-        _strict_int(params["seasonal_d"], "params.seasonal_d", minimum=0, maximum=2)
+        _strict_int(params["seasonal_d"], "params.seasonal_d", minimum=0, maximum=1)
     for key in ("alpha", "beta", "gamma", "theta"):
         if params.get(key) is not None:
             number = _strict_number(params[key], f"params.{key}")
@@ -406,6 +412,39 @@ class Runtime:
         engine = build_engine(manifest.get("engine") or "auto", merged)
         return engine
 
+    def _manifest_target_hint(self, model: str) -> str | None:
+        canonical = self.store.find(model)
+        if canonical is None:
+            return None
+        try:
+            target = self.store.read_manifest(canonical).get("target")
+        except StoreError:
+            return None
+        return str(target) if target else None
+
+    def _load_series(
+        self,
+        data: Any,
+        *,
+        target: str | None,
+        model: str,
+        fill: str,
+        freq: str | None,
+        time_column: str | None,
+    ) -> SeriesData:
+        if isinstance(data, SeriesData):
+            return data
+        if target is not None or _market_series_requested(data):
+            return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+        hint = self._manifest_target_hint(model)
+        if hint:
+            try:
+                return load_data(data, target=hint, fill=fill, freq=freq, time_column=time_column)
+            except DataError as exc:
+                if "target column" not in str(exc):
+                    raise
+        return load_data(data, target=None, fill=fill, freq=freq, time_column=time_column)
+
     # ------------------------------------------------------------------
     # Pull / create / show / list / ps
     # ------------------------------------------------------------------
@@ -532,6 +571,8 @@ class Runtime:
             existed = model_path.exists()
             if existed and not force:
                 raise ModelExists(f"model {name!r} already exists (use --force to overwrite)")
+            created = False
+            backup_moved = False
             try:
                 if existed:
                     backup_dir = Path(
@@ -542,6 +583,7 @@ class Runtime:
                     )
                     backup_path = backup_dir / "model"
                     os.replace(model_path, backup_path)
+                    backup_moved = True
                 manifest = self.store.create(
                     name,
                     entry.id,
@@ -558,14 +600,15 @@ class Runtime:
                     freq=recipe.freq,
                     fill=recipe.fill,
                 )
+                created = True
                 model_path = self.store.path_for(name)
                 (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
             except BaseException:
-                if self.store.exists(name):
+                if created and self.store.exists(name):
                     target_path = self.store.path_for(name)
                     if target_path.exists():
                         shutil.rmtree(target_path, ignore_errors=True)
-                if backup_path is not None and backup_path.exists():
+                if backup_moved and backup_path is not None and backup_path.exists():
                     if model_path.exists():
                         shutil.rmtree(model_path, ignore_errors=True)
                     os.replace(backup_path, model_path)
@@ -731,10 +774,13 @@ class Runtime:
         include_history: bool = True,
         session: Session | None = None,
     ) -> Json:
-        series = (
-            data
-            if isinstance(data, SeriesData)
-            else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+        series = self._load_series(
+            data,
+            target=target,
+            model=model,
+            fill=fill,
+            freq=freq,
+            time_column=time_column,
         )
         _validate_params(params)
         _validate_limits(params)
@@ -935,10 +981,13 @@ class Runtime:
         from_scratch: bool = True,
         session: Session | None = None,
     ) -> Json:
-        series = (
-            data
-            if isinstance(data, SeriesData)
-            else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+        series = self._load_series(
+            data,
+            target=target,
+            model=model,
+            fill=fill,
+            freq=freq,
+            time_column=time_column,
         )
         _validate_params(params)
         _validate_limits(params)

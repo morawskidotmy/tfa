@@ -228,6 +228,37 @@ def test_load_engine_with_params_keeps_stored_state(store: ModelStore, seasonal_
     np.testing.assert_allclose(loaded.predict(5).mean, engine.predict(5).mean, rtol=1e-8)
 
 
+def test_save_engine_keeps_old_pair_visible_during_manifest_write(
+    store: ModelStore, seasonal_y: np.ndarray, monkeypatch
+):
+    first = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    second = build_engine("theta", {"seasonality": 12}).fit(seasonal_y + 100)
+    store.create("theta", "theta", first.params)
+    store.save_engine("theta", first)
+    expected_old = first.predict(5).mean
+    expected_new = second.predict(5).mean
+    observed: list[np.ndarray] = []
+    real_write = store.write_manifest
+
+    def hooked_write(ref, manifest):
+        loaded, _ = store.load_engine("theta")
+        observed.append(loaded.predict(5).mean)
+        return real_write(ref, manifest)
+
+    monkeypatch.setattr(store, "write_manifest", hooked_write)
+    store.save_engine("theta", second)
+    assert len(observed) == 1
+    np.testing.assert_allclose(observed[0], expected_old, rtol=1e-8)
+    loaded, manifest = store.load_engine("theta")
+    assert manifest["state_file"] == "weights.npz"
+    assert manifest["state_rev"]
+    np.testing.assert_allclose(loaded.predict(5).mean, expected_new, rtol=1e-8)
+    revisions = list(store.path_for("theta").glob("weights-*.npz"))
+    assert len(revisions) == 1
+    assert revisions[0].name == manifest["state_rev"]
+    assert (store.path_for("theta") / "weights.npz").is_file()
+
+
 def test_concurrent_save_and_load_are_consistent(store: ModelStore, seasonal_y: np.ndarray):
     import threading
 

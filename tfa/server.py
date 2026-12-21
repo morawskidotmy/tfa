@@ -528,7 +528,12 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if data is None:
             data, defaults = self._manifest_source(model, body)
-        target = body.get("target") if body.get("target") is not None else defaults.get("target")
+        if body.get("target") is not None:
+            target = body.get("target")
+        elif body.get("market_series") is not None:
+            target = None
+        else:
+            target = defaults.get("target")
         with self.runtime.session(
             model,
             "forecast",
@@ -566,7 +571,12 @@ class TFAHandler(BaseHTTPRequestHandler):
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
             data, defaults = self._manifest_source(model, body)
-        target = body.get("target") if body.get("target") is not None else defaults.get("target")
+        if body.get("target") is not None:
+            target = body.get("target")
+        elif body.get("market_series") is not None:
+            target = None
+        else:
+            target = defaults.get("target")
         return self.runtime.inspect_data(
             data,
             target=target,
@@ -585,7 +595,12 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if data is None:
             data, defaults = self._manifest_source(model, body)
-        target = body.get("target") if body.get("target") is not None else defaults.get("target")
+        if body.get("target") is not None:
+            target = body.get("target")
+        elif body.get("market_series") is not None:
+            target = None
+        else:
+            target = defaults.get("target")
         with self.runtime.session(
             model,
             "train",
@@ -628,10 +643,15 @@ class TFAHandler(BaseHTTPRequestHandler):
             value = body.get(key)
             return default if value is None else value
 
+        live_target = (
+            body.get("target")
+            if body.get("target") is not None
+            else (None if body.get("market_series") is not None else defaults.get("target"))
+        )
         options = LiveOptions(
             model=model,
             source=source,
-            target=option("target", defaults.get("target")),
+            target=live_target,
             horizon=body.get("horizon"),
             interval=option("interval", 2.0),
             retrain=_bool_field(body, "retrain", True),

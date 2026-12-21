@@ -767,8 +767,42 @@ def test_data_less_forecast_uses_saved_target(live_server, tmp_path: Path):
     client.train("theta", str(path), target="orders", horizon=3, save=True)
     result = client.forecast("theta", horizon=3, evaluate=False)
     assert result["target"] == "orders"
+    supplied = client.forecast("theta", str(path), horizon=3, evaluate=False)
+    assert supplied["target"] == "orders"
     info = client.inspect(model="theta")
     assert info["targets"] == ["orders"]
+
+
+def test_market_series_override_beats_saved_target(live_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+
+    def fake_fetch(source, **kwargs):
+        frame = pd.DataFrame(
+            {
+                "price": np.linspace(0.4, 0.5, 12),
+                "volume": np.linspace(1000, 2200, 12),
+            },
+            index=index,
+        )
+        meta = {
+            "provider": "kalshi",
+            "title": "Test",
+            "series": kwargs.get("series", "price"),
+        }
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    _server, _store, url = live_server
+    client = Client(url)
+    source = "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc/kxhighny-24dec31-t71"
+    client.train("naive", source, target="price", horizon=2, save=True)
+    result = client.forecast("naive", horizon=2, evaluate=False, market_series="volume")
+    assert result["target"] == "volume"
+    assert result["values"] == [2200.0, 2200.0]
 
 
 def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):

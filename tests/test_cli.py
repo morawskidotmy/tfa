@@ -243,6 +243,10 @@ def test_manifest_saved_target_and_live_market_flags(tmp_path: Path, monkeypatch
     forecast = _json(capsys)
     assert forecast["target"] == "orders"
     assert len(forecast["values"]) == 3
+    capsys.readouterr()
+    assert main(["run", "theta", "-d", str(path), "--json"]) == 0
+    supplied = _json(capsys)
+    assert supplied["target"] == "orders"
 
     index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
     calls: list[dict] = []

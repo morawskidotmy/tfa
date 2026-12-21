@@ -288,7 +288,9 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
             data, defaults, persisted = _source_from_manifest(runtime, args.model)
         data = _wrap_market(data, args, persisted)
     options = {
-        "target": args.target if client is not None else (args.target or defaults.get("target")),
+        "target": args.target
+        if client is not None
+        else (args.target or (None if args.market_series else defaults.get("target"))),
         "horizon": args.horizon,
         "params": params or None,
         "fit": not args.no_fit,
@@ -328,7 +330,9 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
             data, defaults, persisted = _source_from_manifest(runtime, args.model)
         data = _wrap_market(data, args, persisted)
     options = {
-        "target": args.target if client is not None else (args.target or defaults.get("target")),
+        "target": args.target
+        if client is not None
+        else (args.target or (None if args.market_series else defaults.get("target"))),
         "horizon": args.horizon,
         "params": params or None,
         "holdout": args.holdout,
@@ -709,7 +713,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     options = LiveOptions(
         model=args.model,
         source=source,
-        target=args.target or defaults.get("target"),
+        target=args.target or (None if args.market_series else defaults.get("target")),
         horizon=args.horizon,
         interval=args.interval,
         retrain=not args.no_retrain,

@@ -322,10 +322,10 @@ class ModelStore:
             manifest.pop("_path", None)
             manifest.pop("size", None)
             old_state_file = manifest.get("state_file")
+            old_state_rev = manifest.get("state_rev")
             arrays: dict[str, np.ndarray] = {}
             scalars: dict[str, Any] = {}
-            weights_path = path / "weights.npz"
-            backup_path: Path | None = None
+            new_rev: str | None = None
             if save_state:
                 for key, value in engine.to_state().items():
                     if isinstance(value, np.ndarray):
@@ -334,9 +334,11 @@ class ModelStore:
                         scalars[key] = _jsonable(value)
                 manifest["state"] = scalars
                 manifest["state_file"] = "weights.npz" if arrays else None
+                manifest["state_rev"] = None
             else:
                 manifest["state"] = {}
                 manifest["state_file"] = None
+                manifest["state_rev"] = None
             manifest["engine"] = manifest.get("engine") or engine.name
             manifest["params"] = _jsonable(engine.params)
             for key, value in (metadata or {}).items():
@@ -348,20 +350,13 @@ class ModelStore:
                 try:
                     with os.fdopen(fd, "wb") as handle:
                         np.savez_compressed(handle, **arrays)
-                    if weights_path.exists():
-                        backup_path = path / f".weights.backup-{uuid.uuid4().hex}.npz"
-                        os.replace(weights_path, backup_path)
-                    os.replace(tmp_name, weights_path)
+                    new_rev = f"weights-{uuid.uuid4().hex[:16]}.npz"
+                    os.replace(tmp_name, path / new_rev)
                 except BaseException:
                     with suppress(OSError):
                         os.unlink(tmp_name)
-                    if (
-                        backup_path is not None
-                        and backup_path.exists()
-                        and not weights_path.exists()
-                    ):
-                        os.replace(backup_path, weights_path)
                     raise
+                manifest["state_rev"] = new_rev
             try:
                 if update_manifest:
                     manifest["trained_at"] = manifest.get("trained_at") or now_iso()
@@ -370,18 +365,34 @@ class ModelStore:
                     manifest["modified_at"] = now_iso()
                     manifest["size"] = self._dir_size(path)
             except BaseException:
-                if arrays:
+                if new_rev is not None:
                     with suppress(OSError):
-                        weights_path.unlink()
-                    if backup_path is not None and backup_path.exists():
-                        os.replace(backup_path, weights_path)
+                        (path / new_rev).unlink()
                 raise
-            if backup_path is not None:
-                with suppress(OSError):
-                    backup_path.unlink()
-            stale = {old_state_file, "weights.npz"} - {manifest.get("state_file"), None}
+            if new_rev is not None:
+                legacy_tmp = path / f".weights-legacy-{uuid.uuid4().hex}.tmp"
+                try:
+                    try:
+                        os.link(path / new_rev, legacy_tmp)
+                    except OSError:
+                        shutil.copyfile(path / new_rev, legacy_tmp)
+                    os.replace(legacy_tmp, path / "weights.npz")
+                except OSError:
+                    with suppress(OSError):
+                        legacy_tmp.unlink()
+                    raise
+            stale: set[str] = set()
+            if isinstance(old_state_rev, str) and old_state_rev != new_rev:
+                stale.add(old_state_rev)
+            if isinstance(old_state_file, str) and old_state_file not in {
+                manifest.get("state_file"),
+                new_rev,
+            }:
+                stale.add(old_state_file)
+            if not arrays and manifest.get("state_file") is None:
+                stale.add("weights.npz")
             for name in stale:
-                if isinstance(name, str) and Path(name).name == name:
+                if Path(name).name == name and name not in {".", ".."}:
                     with suppress(OSError):
                         (path / name).unlink()
             return manifest
@@ -399,19 +410,35 @@ class ModelStore:
             engine = build_engine(engine_name, effective)
             state: dict[str, Any] = dict(manifest.get("state") or {})
             state_file = manifest.get("state_file")
-            if state_file is not None:
+            state_rev = manifest.get("state_rev")
+
+            def checked_state_path(name: Any, label: str) -> Path | None:
+                if name is None:
+                    return None
                 if (
-                    not isinstance(state_file, str)
-                    or not state_file
-                    or Path(state_file).name != state_file
-                    or state_file in {".", ".."}
+                    not isinstance(name, str)
+                    or not name
+                    or Path(name).name != name
+                    or name in {".", ".."}
                 ):
-                    raise StoreError(f"invalid state_file for {resolved}: {state_file!r}")
-                weights = self.path_for(resolved) / state_file
-                if not weights.is_file():
-                    raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
+                    raise StoreError(f"invalid {label} for {resolved}: {name!r}")
+                return self.path_for(resolved) / name
+
+            legacy_weights = checked_state_path(state_file, "state_file")
+            active_weights = (
+                checked_state_path(state_rev, "state_rev")
+                if state_rev is not None
+                else legacy_weights
+            )
+            if legacy_weights is not None and not legacy_weights.is_file():
+                raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
+            if active_weights is not None:
+                if not active_weights.is_file():
+                    raise StoreError(
+                        f"weights file {active_weights.name!r} is missing for {resolved}"
+                    )
                 try:
-                    with np.load(weights, allow_pickle=False) as data:
+                    with np.load(active_weights, allow_pickle=False) as data:
                         for key in data.files:
                             state[key] = data[key]
                 except (OSError, ValueError) as exc:

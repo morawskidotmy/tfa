@@ -366,6 +366,20 @@ def test_frequency_inference():
     assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="D")) == "D"
     assert infer_freq(pd.date_range("2024-01-01", periods=10, freq="MS")) == "MS"
     assert infer_freq(pd.date_range("2024-01-31", periods=10, freq="ME")) == "ME"
+    quarters = pd.date_range("2020-01-01", periods=8, freq="QS")
+    years = pd.date_range("2015-01-01", periods=8, freq="YS")
+    assert infer_freq(quarters) == "QS-JAN"
+    assert infer_freq(years) == "YS-JAN"
+    quarter_series = load_data(pd.DataFrame({"date": quarters, "y": np.arange(8.0)}))
+    assert list(quarter_series.future_index(2)) == [
+        pd.Timestamp("2022-01-01"),
+        pd.Timestamp("2022-04-01"),
+    ]
+    year_series = load_data(pd.DataFrame({"date": years, "y": np.arange(8.0)}))
+    assert list(year_series.future_index(2)) == [
+        pd.Timestamp("2023-01-01"),
+        pd.Timestamp("2024-01-01"),
+    ]
     assert infer_freq(pd.RangeIndex(5)) is None
     assert normalize_freq("H") == "h"
     assert normalize_freq("M") == "ME"

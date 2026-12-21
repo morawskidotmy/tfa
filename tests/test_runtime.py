@@ -415,6 +415,9 @@ def test_strict_param_types_and_ranges(runtime: Runtime, csv_path: Path):
         {"lags": True},
         {"epochs": True},
         {"hidden": [4.5]},
+        {"hidden": "8,8,8,8,8"},
+        {"hidden": "1024"},
+        {"seasonal_d": 2},
         {"horizon": 1e9},
         {"alpha": -1},
         {"p": 2.5},
@@ -474,6 +477,57 @@ def test_mixed_case_targets_resolve_canonically(runtime: Runtime, csv_path: Path
     assert result["target"] == "sales"
     trained = runtime.train("theta", csv_path, target="SALES", horizon=2, save=False)
     assert trained["target"] == "sales"
+
+
+def test_saved_target_used_when_data_is_supplied(runtime: Runtime, tmp_path: Path):
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    runtime.train("theta", str(path), target="orders", horizon=3, save=True)
+    result = runtime.forecast("theta", str(path), horizon=3, evaluate_=False)
+    assert result["target"] == "orders"
+    result = runtime.forecast("theta", str(path), target="SALES", horizon=3, evaluate_=False)
+    assert result["target"] == "sales"
+
+
+def test_force_create_backup_failure_preserves_old_model(
+    runtime: Runtime, csv_path: Path, tmp_path: Path, monkeypatch
+):
+    import tfa.runtime as runtime_module
+
+    runtime.train("theta", csv_path, horizon=3)
+    before = runtime.store.read_manifest("theta")
+    weights = runtime.store.path_for("theta") / "weights.npz"
+    original = weights.read_bytes()
+    recipe = f"FROM theta\nTARGET sales\nTRAIN {csv_path}\n"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            runtime_module.tempfile,
+            "mkdtemp",
+            lambda *a, **k: (_ for _ in ()).throw(OSError("no backup")),
+        )
+        with pytest.raises(OSError, match="no backup"):
+            runtime.create("theta", recipe, force=True)
+    assert runtime.store.read_manifest("theta")["trained_at"] == before["trained_at"]
+    assert weights.read_bytes() == original
+
+    real_replace = runtime_module.os.replace
+    model_path = runtime.store.path_for("theta")
+
+    def fail_backup(src, dst):
+        if str(src) == str(model_path):
+            raise OSError("move failed")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_module.os, "replace", fail_backup)
+        with pytest.raises(OSError, match="move failed"):
+            runtime.create("theta", recipe, force=True)
+    assert runtime.store.read_manifest("theta")["trained_at"] == before["trained_at"]
+    assert weights.read_bytes() == original
 
 
 def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):

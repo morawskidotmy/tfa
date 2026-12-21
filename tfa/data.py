@@ -217,10 +217,12 @@ def _freq_from_delta(seconds: float) -> str:
         return f"{max(1, round(seconds / 86400))}D"
     if seconds < 27 * 86400:
         return f"{max(1, round(seconds / (7 * 86400)))}W"
-    if seconds < 200 * 86400:
+    if seconds < 60 * 86400:
         return "MS"
-    if seconds < 500 * 86400:
+    if seconds < 200 * 86400:
         return "QS"
+    if seconds < 500 * 86400:
+        return "YS"
     return "YS"
 
 
