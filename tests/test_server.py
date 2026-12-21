@@ -499,6 +499,63 @@ def test_remote_forecast_no_eval_and_json_safety(live_server, csv_path: Path, ca
     assert strict["missing"] >= 1
 
 
+def test_server_validation_and_session_error_status(live_server, csv_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    for body in (
+        {"model": "naive", "values": [1, 2, 3, 4], "horizon": 10001},
+        {"model": "naive", "values": [1, 2, 3, 4], "horizon": -1},
+        {"model": "naive", "values": [1, 2, 3, 4], "horizon": 1e400},
+        {"model": "prophet", "values": list(range(20)), "params": {"changepoints": 500}},
+    ):
+        request = urllib.request.Request(
+            url + "/api/forecast",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+    with pytest.raises(ClientError) as exc:
+        client.forecast("nope-not-real", {"values": [1, 2, 3, 4]})
+    assert "unknown model" in str(exc.value)
+    with pytest.raises(ClientError):
+        client.train("mlp", str(csv_path), horizon=2, epochs=200000, save=False)
+    sessions = client.ps()
+    assert sessions
+    assert all(session["status"] == "error" for session in sessions)
+
+
+def test_malformed_origin_and_partial_live_headers(live_server):
+    server, _store, _url = live_server
+    host, port = server.server_address
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    connection.request(
+        "GET",
+        "/api/version",
+        headers={"Origin": f"http://{host}:bad"},
+    )
+    response = connection.getresponse()
+    assert response.status == 403
+    connection.close()
+
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    connection.putrequest("POST", "/api/live")
+    connection.putheader("Host", f"{host}:{port}")
+    connection.putheader("Content-Length", "100")
+    connection.putheader("Content-Type", "application/json")
+    connection.endheaders()
+    connection.close()
+    time.sleep(0.2)
+    client = Client(f"http://{host}:{port}")
+    assert not [
+        session
+        for session in client.ps()
+        if session["mode"] == "live" and session["status"] == "running"
+    ]
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

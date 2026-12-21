@@ -69,13 +69,18 @@ def normalize_ref(ref: str) -> str:
     name = name.strip().strip("/")
     if not name:
         raise StoreError("model name cannot be empty")
-    if name.startswith(".") or ".." in Path(name).parts:
+    parts = Path(name).parts
+    if any(part in {".", ".."} or part.startswith(".") for part in parts):
         raise StoreError(f"invalid model name {ref!r}")
     if not _REF_RE.match(name):
         raise StoreError(
             f"invalid model name {ref!r}; use letters, digits, '.', '_', '-' and optional ':tag'"
         )
-    if not re.fullmatch(r"[a-z0-9._-]+", tag, re.IGNORECASE):
+    if (
+        not re.fullmatch(r"[a-z0-9._-]+", tag, re.IGNORECASE)
+        or tag in {".", ".."}
+        or tag.startswith(".")
+    ):
         raise StoreError(f"invalid tag in {ref!r}")
     return f"{name}:{tag}"
 
@@ -95,7 +100,7 @@ class ModelStore:
         name, tag = split_ref(normalize_ref(ref))
         path = (self.root / name / tag).resolve()
         root = self.root.resolve()
-        if root not in path.parents and path != root:
+        if path == root or path.parent == root or root not in path.parents:
             raise StoreError(f"model path escapes the store: {ref!r}")
         return path
 
@@ -297,6 +302,8 @@ class ModelStore:
         *,
         update_manifest: bool = True,
         save_state: bool = True,
+        metadata: dict[str, Any] | None = None,
+        bump_runs: bool = False,
     ) -> dict[str, Any]:
         with self.lock():
             resolved = self.find(ref) or normalize_ref(ref)
@@ -314,8 +321,11 @@ class ModelStore:
             )
             manifest.pop("_path", None)
             manifest.pop("size", None)
+            old_state_file = manifest.get("state_file")
             arrays: dict[str, np.ndarray] = {}
             scalars: dict[str, Any] = {}
+            weights_path = path / "weights.npz"
+            backup_path: Path | None = None
             if save_state:
                 for key, value in engine.to_state().items():
                     if isinstance(value, np.ndarray):
@@ -324,31 +334,56 @@ class ModelStore:
                         scalars[key] = _jsonable(value)
                 manifest["state"] = scalars
                 manifest["state_file"] = "weights.npz" if arrays else None
-                if arrays:
-                    fd, tmp_name = tempfile.mkstemp(dir=path, prefix=".weights.", suffix=".tmp")
-                    try:
-                        with os.fdopen(fd, "wb") as handle:
-                            np.savez_compressed(handle, **arrays)
-                        os.replace(tmp_name, path / "weights.npz")
-                    except BaseException:
-                        with suppress(OSError):
-                            os.unlink(tmp_name)
-                        raise
-                else:
-                    weights = path / "weights.npz"
-                    if weights.exists():
-                        weights.unlink()
             else:
                 manifest["state"] = {}
                 manifest["state_file"] = None
             manifest["engine"] = manifest.get("engine") or engine.name
             manifest["params"] = _jsonable(engine.params)
-            if update_manifest:
-                manifest["trained_at"] = manifest.get("trained_at") or now_iso()
-                manifest = self.write_manifest(resolved, manifest)
-            else:
-                manifest["modified_at"] = now_iso()
-                manifest["size"] = self._dir_size(path)
+            for key, value in (metadata or {}).items():
+                manifest[key] = _jsonable(value)
+            if bump_runs:
+                manifest["runs"] = int(manifest.get("runs") or 0) + 1
+            if arrays:
+                fd, tmp_name = tempfile.mkstemp(dir=path, prefix=".weights.", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        np.savez_compressed(handle, **arrays)
+                    if weights_path.exists():
+                        backup_path = path / f".weights.backup-{uuid.uuid4().hex}.npz"
+                        os.replace(weights_path, backup_path)
+                    os.replace(tmp_name, weights_path)
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    if (
+                        backup_path is not None
+                        and backup_path.exists()
+                        and not weights_path.exists()
+                    ):
+                        os.replace(backup_path, weights_path)
+                    raise
+            try:
+                if update_manifest:
+                    manifest["trained_at"] = manifest.get("trained_at") or now_iso()
+                    manifest = self.write_manifest(resolved, manifest)
+                else:
+                    manifest["modified_at"] = now_iso()
+                    manifest["size"] = self._dir_size(path)
+            except BaseException:
+                if arrays:
+                    with suppress(OSError):
+                        weights_path.unlink()
+                    if backup_path is not None and backup_path.exists():
+                        os.replace(backup_path, weights_path)
+                raise
+            if backup_path is not None:
+                with suppress(OSError):
+                    backup_path.unlink()
+            stale = {old_state_file, "weights.npz"} - {manifest.get("state_file"), None}
+            for name in stale:
+                if isinstance(name, str) and Path(name).name == name:
+                    with suppress(OSError):
+                        (path / name).unlink()
             return manifest
 
     def load_engine(self, ref: str, params: dict[str, Any] | None = None):
@@ -374,15 +409,19 @@ class ModelStore:
             weights = self.path_for(resolved) / state_file
             if not weights.is_file():
                 raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
-            if not params:
-                try:
-                    with np.load(weights, allow_pickle=False) as data:
-                        for key in data.files:
-                            state[key] = data[key]
-                except (OSError, ValueError) as exc:
-                    raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
-        if state and not params:
-            engine.load_state(state)
+            try:
+                with np.load(weights, allow_pickle=False) as data:
+                    for key in data.files:
+                        state[key] = data[key]
+            except (OSError, ValueError) as exc:
+                raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
+        if state:
+            try:
+                engine.load_state(state)
+            except Exception as exc:  # noqa: BLE001 - surface incompatible stored state
+                raise StoreError(
+                    f"stored state for {resolved} is incompatible with the requested params: {exc}"
+                ) from exc
         return engine, manifest
 
     def set_engine_params(self, ref: str, params: dict[str, Any]) -> dict[str, Any]:

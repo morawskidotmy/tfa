@@ -103,6 +103,34 @@ async def test_tui_pull_does_not_force_overwrite(tmp_path: Path, monkeypatch):
     assert calls[0][1] is False
 
 
+@pytest.mark.asyncio
+async def test_tui_invalid_horizon_logs_instead_of_raising(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source=str(ROOT / "examples" / "airline.csv"), default_model="theta")
+    async with app.run_test(size=(140, 45)) as pilot:
+        app.query_one("#horizon", Input).value = "abc"
+        app.action_train_model()
+        await pilot.pause(0.1)
+        app._start_live()
+        await pilot.pause(0.1)
+        assert app.live_runner is None
+
+
+@pytest.mark.asyncio
+async def test_tui_live_finished_does_not_clear_new_runner(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source="", default_model="auto")
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        old = object()
+        new = object()
+        app.live_runner = new
+        app._live_finished(old)
+        assert app.live_runner is new
+        app._live_finished(new)
+        assert app.live_runner is None
+
+
 def _live_event() -> dict:
     history = {
         "timestamps": [

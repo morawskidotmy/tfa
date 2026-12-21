@@ -243,11 +243,16 @@ def _parse_times(series: pd.Series) -> pd.Series | None:
         if finite.empty:
             return None
         median = float(finite.abs().median())
-        if median > 1e11:
-            parsed = pd.to_datetime(values.astype("Int64"), unit="ms", errors="coerce")
-        elif median > 1e8:
-            parsed = pd.to_datetime(values.astype("Int64"), unit="s", errors="coerce")
-        else:
+        try:
+            if median > 1e14:
+                parsed = pd.to_datetime(values, unit="us", errors="coerce")
+            elif median > 1e11:
+                parsed = pd.to_datetime(values, unit="ms", errors="coerce")
+            elif median > 1e8:
+                parsed = pd.to_datetime(values, unit="s", errors="coerce")
+            else:
+                return None
+        except (ValueError, TypeError, OverflowError):
             return None
         if parsed.notna().mean() >= 0.8:
             return parsed
@@ -255,7 +260,13 @@ def _parse_times(series: pd.Series) -> pd.Series | None:
     text = series.astype(str).str.strip()
     if not len(text):
         return None
-    parsed = pd.to_datetime(text, errors="coerce", format="mixed")
+    try:
+        parsed = pd.to_datetime(text, errors="coerce", format="mixed")
+    except (ValueError, TypeError, OverflowError):
+        try:
+            parsed = pd.to_datetime(text, errors="coerce", format="mixed", utc=True)
+        except (ValueError, TypeError, OverflowError):
+            return None
     if parsed.notna().mean() >= 0.8:
         return parsed
     return None
@@ -379,7 +390,10 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                             f"timestamps length ({len(stamps)}) does not match "
                             f"values length ({len(frame)})"
                         )
-                    frame.insert(0, payload.get("time_column") or "timestamp", stamps)
+                    time_name = str(payload.get("time_column") or "timestamp")
+                    if time_name in frame.columns:
+                        raise DataError(f"time column {time_name!r} collides with a value column")
+                    frame.insert(0, time_name, stamps)
                 return frame
             frame = pd.DataFrame({target_name: list(values)})
             if timestamps is not None:
@@ -389,7 +403,10 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                         f"timestamps length ({len(stamps)}) does not match "
                         f"values length ({len(frame)})"
                     )
-                frame.insert(0, payload.get("time_column") or "timestamp", stamps)
+                time_name = str(payload.get("time_column") or "timestamp")
+                if time_name in frame.columns:
+                    raise DataError(f"time column {time_name!r} collides with a value column")
+                frame.insert(0, time_name, stamps)
             return frame
         try:
             return pd.DataFrame(payload)

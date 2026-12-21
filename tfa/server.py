@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import select
 import socket
 import sys
 import threading
+import time
 import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,8 +37,10 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__, catalog, config
 from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
-from .runtime import Runtime
-from .store import ModelStore
+from .models import UnknownModelError
+from .models.base import ModelError
+from .runtime import Runtime, RuntimeError_
+from .store import ModelExists, ModelNotFound, ModelStore, StoreError
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 
@@ -79,6 +83,18 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _check_json_finite(value: Any) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite number in JSON body")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_json_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_finite(item)
+
+
 def _watch_disconnect(sock: socket.socket, runner: LiveRunner) -> None:
     while not runner.stop_event.is_set():
         try:
@@ -98,6 +114,14 @@ def _watch_disconnect(sock: socket.socket, runner: LiveRunner) -> None:
         if not peek:
             runner.stop()
             return
+        try:
+            sock.recv(4096)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            runner.stop()
+            return
+        time.sleep(0.05)
 
 
 def _compact(value: Any, limit: int = 200) -> str:
@@ -108,6 +132,7 @@ def _compact(value: Any, limit: int = 200) -> str:
 class TFAHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"tfa/{__version__}"
+    timeout = 30
     runtime: Runtime
     verbose = False
 
@@ -145,14 +170,20 @@ class TFAHandler(BaseHTTPRequestHandler):
             return False
         origin = self.headers.get("Origin")
         if origin:
-            parsed = urlparse(origin)
-            if parsed.scheme != "http" or not parsed.hostname:
+            try:
+                parsed = urlparse(origin)
+                scheme = parsed.scheme
+                origin_host = (parsed.hostname or "").lower()
+                origin_port = parsed.port or 80
+            except ValueError:
+                self._error("cross-origin requests are not allowed", 403)
+                return False
+            if scheme != "http" or not origin_host:
                 self._error("cross-origin requests are not allowed", 403)
                 return False
             host_name, host_port = _split_host_port(host)
-            origin_port = parsed.port or 80
             request_port = host_port if host_port is not None else 80
-            if parsed.hostname.lower() != host_name or origin_port != request_port:
+            if origin_host != host_name or origin_port != request_port:
                 self._error("cross-origin requests are not allowed", 403)
                 return False
         return True
@@ -175,6 +206,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             return {}
         if not isinstance(payload, dict):
             raise ValueError("request body must be a JSON object")
+        _check_json_finite(payload)
         return payload
 
     def _stream(self, events) -> None:
@@ -250,6 +282,8 @@ class TFAHandler(BaseHTTPRequestHandler):
             self._json({"status": "deleted", "model": self.runtime.delete(name)})
         except PayloadTooLarge as exc:
             self._error(str(exc), 413)
+        except TimeoutError:
+            self._error("request timed out", 408)
         except Exception as exc:  # noqa: BLE001
             self._error(str(exc), 400)
 
@@ -292,10 +326,16 @@ class TFAHandler(BaseHTTPRequestHandler):
                 self._error(f"unknown endpoint {path}", 404)
         except PayloadTooLarge as exc:
             self._error(str(exc), 413)
+        except (UnknownModelError, ModelNotFound) as exc:
+            self._error(str(exc), 404)
+        except (ModelExists, StoreError) as exc:
+            self._error(str(exc), 400)
         except KeyError as exc:
             self._error(f"missing field: {exc}", 400)
-        except (ValueError, TypeError) as exc:
+        except (RuntimeError_, ModelError, ValueError, TypeError, OverflowError) as exc:
             self._error(str(exc), 400)
+        except TimeoutError:
+            self._error("request timed out", 408)
         except FileNotFoundError as exc:
             self._error(str(exc), 404)
         except Exception as exc:  # noqa: BLE001
@@ -417,14 +457,13 @@ class TFAHandler(BaseHTTPRequestHandler):
         data = self._data(body)
         if data is None:
             data = self._manifest_data(model)
-        session = self.runtime.new_session(
+        with self.runtime.session(
             model,
             "forecast",
             source=_compact(data),
             target=body.get("target"),
             horizon=body.get("horizon"),
-        )
-        try:
+        ) as session:
             result = self.runtime.forecast(
                 model,
                 data,
@@ -440,8 +479,6 @@ class TFAHandler(BaseHTTPRequestHandler):
                 include_history=bool(body.get("history", body.get("include_history", True))),
                 session=session,
             )
-        finally:
-            self.runtime.finish_session(session)
         result["session_id"] = session.id
         return result
 
@@ -465,14 +502,13 @@ class TFAHandler(BaseHTTPRequestHandler):
         data = self._data(body)
         if data is None:
             data = self._manifest_data(model)
-        session = self.runtime.new_session(
+        with self.runtime.session(
             model,
             "train",
             source=_compact(data),
             target=body.get("target"),
             horizon=body.get("horizon"),
-        )
-        try:
+        ) as session:
             result = self.runtime.train(
                 model,
                 data,
@@ -489,8 +525,6 @@ class TFAHandler(BaseHTTPRequestHandler):
                 from_scratch=bool(body.get("from_scratch", True)),
                 session=session,
             )
-        finally:
-            self.runtime.finish_session(session)
         result.pop("manifest", None)
         result["session_id"] = session.id
         return result
@@ -534,7 +568,6 @@ class TFAHandler(BaseHTTPRequestHandler):
             horizon=options.horizon,
         )
         runner = LiveRunner(self.runtime, options, session=session)
-        self._headers(200, "application/x-ndjson")
         disconnected = False
 
         def send(event: dict[str, Any]) -> None:
@@ -550,29 +583,31 @@ class TFAHandler(BaseHTTPRequestHandler):
             if event.get("event") == "stopped":
                 runner.stop()
 
-        watcher = threading.Thread(
-            target=_watch_disconnect,
-            args=(self.connection, runner),
-            name="tfa-live-watch",
-            daemon=True,
-        )
-        watcher.start()
-        status = "stopped"
+        watcher: threading.Thread | None = None
+        status = "error"
         try:
+            self._headers(200, "application/x-ndjson")
+            watcher = threading.Thread(
+                target=_watch_disconnect,
+                args=(self.connection, runner),
+                name="tfa-live-watch",
+                daemon=True,
+            )
+            watcher.start()
             runner.run(send)
+            status = "stopped"
         except OSError:
-            status = "disconnected"
             runner.stop()
         except Exception:
-            status = "error"
             # ``run`` already emitted an error event; headers are gone, so do
             # not attempt to send an HTTP error response here.
             runner.stop()
         finally:
             runner.stop()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
             if session.status == "running":
                 self.runtime.finish_session(session, status=status)
-            watcher.join(timeout=1.0)
 
 
 class TFAServer(ThreadingHTTPServer):

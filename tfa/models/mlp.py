@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import BaseEngine, ModelError
+from .base import BaseEngine, ModelError, _as_series
 from .regression import auto_lags
 
 
@@ -187,7 +187,7 @@ class MLPEngine(BaseEngine):
         self._fit_impl(y, warm_start=False)
 
     def finetune(self, y, epochs: int | None = None, lr: float | None = None, **kwargs) -> dict:
-        values = np.asarray(y, float).reshape(-1)
+        values = _as_series(y)
         self.n_obs_ = int(values.size)
         self._fit_impl(values, warm_start=True, epochs=epochs, lr=lr)
         self._fitted = True

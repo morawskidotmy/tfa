@@ -274,9 +274,38 @@ def test_create_failure_is_atomic_and_force_preserves_old(
 
 
 def test_create_rejects_non_finite_params(runtime: Runtime):
-    with pytest.raises(RuntimeError, match="finite"):
-        runtime.create("bad", "FROM theta\n", params={"alpha": float("nan")}, train=False)
-    assert not runtime.store.exists("bad")
+    for bad in (float("nan"), "nan", float("inf"), "inf", "Infinity"):
+        with pytest.raises(RuntimeError, match="finite"):
+            runtime.create("bad", "FROM theta\n", params={"alpha": bad}, train=False)
+        assert not runtime.store.exists("bad")
+
+
+def test_create_rejects_traversal_name_without_touching_store(runtime: Runtime, csv_path: Path):
+    runtime.train("theta", csv_path, horizon=3)
+    with pytest.raises(RuntimeError):
+        runtime.create("theta:..", "FROM theta\n", force=True, train=False)
+    with pytest.raises(RuntimeError):
+        runtime.create("theta:.", "FROM theta\n", force=True, train=False)
+    assert runtime.store.exists("theta")
+
+
+def test_horizon_and_param_limits(runtime: Runtime, csv_path: Path):
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.forecast("theta", csv_path, horizon=0)
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.forecast("theta", csv_path, horizon=-2)
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.forecast("theta", csv_path, horizon=10001)
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.train("theta", csv_path, horizon=-3, save=False)
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.train("theta", csv_path, horizon=0, save=False)
+    with pytest.raises(RuntimeError, match="changepoints"):
+        runtime.forecast("prophet", csv_path, horizon=2, params={"changepoints": 500})
+    with pytest.raises(RuntimeError, match="epochs"):
+        runtime.train("mlp", csv_path, horizon=2, epochs=200000, save=False)
+    with pytest.raises(RuntimeError, match="lr"):
+        runtime.train("mlp", csv_path, horizon=2, lr=0.0, save=False)
 
 
 def test_forecast_rejects_non_finite_params(runtime: Runtime, csv_path: Path):

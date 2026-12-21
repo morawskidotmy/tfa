@@ -249,6 +249,40 @@ def test_dict_values_with_timestamps_keep_dates():
         load_data(values={"sales": [1.0, 2.0]}, timestamps=stamps)
 
 
+def test_mixed_timezone_and_fractional_epoch_timestamps(tmp_path: Path):
+    mixed = pd.DataFrame(
+        {
+            "date": [
+                "2024-01-01T00:00:00+01:00",
+                "2024-01-01T01:00:00+01:00",
+                "2024-07-01T00:00:00+02:00",
+                "2024-07-01T01:00:00+02:00",
+                "2024-07-01T02:00:00+02:00",
+            ],
+            "sales": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    path = tmp_path / "mixed.csv"
+    mixed.to_csv(path, index=False)
+    series = load_data(path)
+    assert isinstance(series.index, pd.DatetimeIndex)
+    assert series.index.tz is not None
+    assert series.n == 5
+
+    stamps = [1700000000.5, 1700003600.5, 1700007200.5, 1700010800.5]
+    fractional = load_data(values=[1.0, 2.0, 3.0, 4.0], timestamps=stamps)
+    assert isinstance(fractional.index, pd.DatetimeIndex)
+    assert fractional.n == 4
+
+
+def test_timestamp_collision_is_clean_error():
+    with pytest.raises(DataError, match="collides"):
+        load_data(
+            values={"timestamp": [1.0, 2.0], "sales": [3.0, 4.0]},
+            timestamps=pd.date_range("2024-01-01", periods=2, freq="D"),
+        )
+
+
 def test_infinite_values_are_treated_as_missing(tmp_path: Path):
     frame = pd.DataFrame(
         {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import importlib.util
 import math
+import os
 import shutil
 import tempfile
 import threading
@@ -91,8 +92,21 @@ def _split_targets(value: str | None) -> list[str]:
     return [piece.strip() for piece in str(value).split(",") if piece.strip()]
 
 
+MAX_HORIZON = 10000
+MAX_EPOCHS = 100000
+MAX_CHANGEPOINTS = 50
+
+
 def _validate_params(value: Any, label: str = "params") -> None:
-    if value is None or isinstance(value, (str, bool)):
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return
+        if not math.isfinite(number):
+            raise RuntimeError_(f"{label} must be finite")
         return
     if isinstance(value, (int, float, np.number)):
         if not math.isfinite(float(value)):
@@ -105,6 +119,64 @@ def _validate_params(value: Any, label: str = "params") -> None:
     if isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             _validate_params(item, f"{label}[{index}]")
+
+
+def _validate_limits(params: dict[str, Any] | None) -> None:
+    if not params:
+        return
+    if params.get("changepoints") is not None:
+        try:
+            count = int(params["changepoints"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.changepoints must be an integer") from exc
+        if count < 0 or count > MAX_CHANGEPOINTS:
+            raise RuntimeError_(f"params.changepoints must be between 0 and {MAX_CHANGEPOINTS}")
+    if params.get("epochs") is not None:
+        try:
+            epochs = int(params["epochs"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.epochs must be an integer") from exc
+        if epochs < 0 or epochs > MAX_EPOCHS:
+            raise RuntimeError_(f"params.epochs must be between 0 and {MAX_EPOCHS}")
+    if params.get("lr") is not None:
+        try:
+            lr = float(params["lr"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.lr must be a finite number") from exc
+        if not math.isfinite(lr) or lr <= 0 or lr > 10:
+            raise RuntimeError_("params.lr must be a finite number in (0, 10]")
+
+
+def _clip_probability_forecast(forecast, market_meta: dict[str, Any] | None, target: str):
+    if not market_meta:
+        return forecast
+    if target != "price" and market_meta.get("series_kind") != "candidate_probability":
+        return forecast
+    forecast.mean = np.clip(forecast.mean, 0.0, 1.0)
+    for attr in ("lower80", "upper80", "lower95", "upper95"):
+        array = getattr(forecast, attr, None)
+        if array is not None:
+            setattr(forecast, attr, np.clip(array, 0.0, 1.0))
+    return forecast
+
+
+def _validate_horizon(value: Any, fallback: Any = None) -> int:
+    raw = value if value is not None else fallback
+    if raw is None:
+        raw = config.DEFAULT_HORIZON
+    if isinstance(raw, bool):
+        raise RuntimeError_("horizon must be a positive integer")
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        raise RuntimeError_("horizon must be a positive integer")
+    try:
+        horizon = int(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError_("horizon must be a positive integer") from exc
+    if horizon <= 0:
+        raise RuntimeError_("horizon must be positive")
+    if horizon > MAX_HORIZON:
+        raise RuntimeError_(f"horizon must be at most {MAX_HORIZON}")
+    return horizon
 
 
 class Runtime:
@@ -141,6 +213,7 @@ class Runtime:
     ) -> tuple[Json, bool]:
         """Return ``(manifest, pulled)`` for a model reference."""
         _validate_params(params)
+        _validate_limits(params)
         canonical = self.store.find(ref)
         if canonical is not None and not force:
             return self.store.read_manifest(canonical), False
@@ -271,6 +344,7 @@ class Runtime:
             raise self._unknown(recipe.base)
         merged = {**entry.params, **recipe.params, **(params or {})}
         _validate_params(merged)
+        _validate_limits(merged)
         name = normalize_ref(name)
         with self.store.lock():
             model_path = self.store.path_for(name)
@@ -279,12 +353,17 @@ class Runtime:
                 raise ModelExists(f"model {name!r} already exists (use --force to overwrite)")
             backup_dir: Path | None = None
             backup_path: Path | None = None
-            if existed:
-                backup_dir = Path(tempfile.mkdtemp(prefix="tfa-backup-"))
-                backup_path = backup_dir / "model"
-                shutil.move(str(model_path), str(backup_path))
             succeeded = False
             try:
+                if existed:
+                    backup_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix=f".{model_path.name}.backup-",
+                            dir=model_path.parent,
+                        )
+                    )
+                    backup_path = backup_dir / "model"
+                    os.replace(model_path, backup_path)
                 manifest = self.store.create(
                     name,
                     entry.id,
@@ -307,7 +386,7 @@ class Runtime:
                         name,
                         source,
                         target=target or recipe.target,
-                        horizon=horizon or recipe.horizon,
+                        horizon=horizon if horizon is not None else recipe.horizon,
                         params=None,
                         fill=recipe.fill or "interpolate",
                         freq=recipe.freq,
@@ -319,10 +398,13 @@ class Runtime:
                 return result
             except BaseException:
                 if self.store.exists(name):
-                    shutil.rmtree(self.store.path_for(name), ignore_errors=True)
+                    target_path = self.store.path_for(name)
+                    if target_path.exists():
+                        shutil.rmtree(target_path, ignore_errors=True)
                 if backup_path is not None and backup_path.exists():
-                    model_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(backup_path), str(model_path))
+                    if model_path.exists():
+                        shutil.rmtree(model_path, ignore_errors=True)
+                    os.replace(backup_path, model_path)
                 raise
             finally:
                 if backup_dir is not None and (succeeded or not (backup_dir / "model").exists()):
@@ -446,12 +528,12 @@ class Runtime:
             if isinstance(data, SeriesData)
             else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         )
+        _validate_params(params)
+        _validate_limits(params)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
-        horizon = int(horizon or manifest.get("horizon") or config.DEFAULT_HORIZON)
-        if horizon <= 0:
-            raise RuntimeError_("horizon must be positive")
+        horizon = _validate_horizon(horizon, manifest.get("horizon"))
 
         results: list[Json] = []
         saved = False
@@ -499,16 +581,7 @@ class Runtime:
                 )
             forecast = engine.predict(horizon)
             market_meta = series.meta.get("market") if isinstance(series.meta, dict) else None
-            is_probability = bool(
-                market_meta
-                and (column == "price" or market_meta.get("series_kind") == "candidate_probability")
-            )
-            if is_probability:
-                forecast.mean = np.clip(forecast.mean, 0.0, 1.0)
-                for attr in ("lower80", "upper80", "lower95", "upper95"):
-                    array = getattr(forecast, attr, None)
-                    if array is not None:
-                        setattr(forecast, attr, np.clip(array, 0.0, 1.0))
+            forecast = _clip_probability_forecast(forecast, market_meta, column)
             future = series.future_index(horizon)
             records = []
             for i in range(horizon):
@@ -572,23 +645,26 @@ class Runtime:
             result["latest"] = _round(latest)
             result["delta"] = _round(records[-1]["value"] - latest) if records else 0.0
             if save and len(targets) == 1:
-                self.store.save_engine(ref, engine, save_state=not is_adapter_here)
-                self.store.update(
+                self.store.save_engine(
                     ref,
-                    params=engine.params,
-                    horizon=horizon,
-                    target=column,
-                    freq=series.freq,
-                    data={
-                        "source": series.source,
-                        "rows": series.n,
-                        "span": series.span,
-                        "freq": series.freq,
+                    engine,
+                    save_state=not is_adapter_here,
+                    metadata={
+                        "params": engine.params,
+                        "horizon": horizon,
                         "target": column,
+                        "freq": series.freq,
+                        "data": {
+                            "source": series.source,
+                            "rows": series.n,
+                            "span": series.span,
+                            "freq": series.freq,
+                            "target": column,
+                        },
+                        "metrics": eval_metrics,
+                        "trained_at": now_iso(),
                     },
-                    metrics=eval_metrics,
-                    trained_at=now_iso(),
-                    runs=int(man.get("runs") or 0) + 1,
+                    bump_runs=True,
                 )
                 saved = True
             results.append(result)
@@ -658,12 +734,13 @@ class Runtime:
                 f"target {column!r} contains missing or non-finite values; "
                 "choose a fill policy other than 'none'"
             )
-        horizon = int(horizon or manifest.get("horizon") or config.DEFAULT_HORIZON)
+        horizon = _validate_horizon(horizon, manifest.get("horizon"))
         if epochs is not None:
             params = {**(params or {}), "epochs": int(epochs)}
         if lr is not None:
             params = {**(params or {}), "lr": float(lr)}
         _validate_params(params)
+        _validate_limits(params)
 
         catalog_entry = self._lookup(manifest.get("catalog") or manifest.get("engine") or ref)
         is_adapter = catalog_entry is not None and catalog_entry.backend != "builtin"
@@ -740,17 +817,20 @@ class Runtime:
             "target": column,
         }
         if save:
-            manifest = self.store.save_engine(ref, engine, save_state=not is_adapter)
-            manifest = self.store.update(
+            manifest = self.store.save_engine(
                 ref,
-                params=engine.params,
-                horizon=horizon,
-                target=column,
-                freq=series.freq,
-                data=data_summary,
-                metrics=metrics,
-                trained_at=trained_at,
-                runs=int(manifest.get("runs") or 0) + 1,
+                engine,
+                save_state=not is_adapter,
+                metadata={
+                    "params": engine.params,
+                    "horizon": horizon,
+                    "target": column,
+                    "freq": series.freq,
+                    "data": data_summary,
+                    "metrics": metrics,
+                    "trained_at": trained_at,
+                },
+                bump_runs=True,
             )
         if session is not None:
             session.touch(

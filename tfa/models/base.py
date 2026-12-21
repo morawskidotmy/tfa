@@ -100,7 +100,8 @@ class BaseEngine(ABC):
         if mean.size < horizon:
             mean = np.pad(mean, (0, horizon - mean.size), mode="edge")
         mean = mean[:horizon]
-        mean[~np.isfinite(mean)] = 0.0
+        if not np.all(np.isfinite(mean)):
+            raise ModelError(f"{self.name}: produced a non-finite forecast")
         if self._nonnegative:
             # Counts, volumes and probabilities must not go below zero; several
             # smoothing fits otherwise extrapolate a negative trend off a spike.

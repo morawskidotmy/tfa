@@ -95,6 +95,28 @@ def test_engine_rejects_unfilled_missing_values():
         build_engine("naive").fit([1.0, 2.0, np.inf, 4.0])
 
 
+def test_engine_predict_raises_on_non_finite_forecast():
+    class Bad(BaseEngine):
+        name = "bad"
+
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+
+        def _predict(self, horizon):
+            return np.full(horizon, np.nan)
+
+    with pytest.raises(ModelError, match="non-finite"):
+        Bad().fit([1.0, 2.0, 3.0]).predict(2)
+
+
+def test_mlp_finetune_rejects_nan():
+    engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
+        np.arange(20, dtype=float)
+    )
+    with pytest.raises(ModelError, match="missing or non-finite"):
+        engine.finetune([1.0, 2.0, np.nan, 4.0, 5.0], epochs=1)
+
+
 def test_too_short_series_rejected():
     for name in ("naive", "theta", "holt_winters"):
         with pytest.raises(ModelError):

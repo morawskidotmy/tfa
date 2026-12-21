@@ -15,6 +15,7 @@ graded data while the next forecast is already on screen.
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -26,7 +27,16 @@ import numpy as np
 import pandas as pd
 
 from .data import DataError, SeriesData, load_data
-from .runtime import Runtime, Session, _round, _timestamp, now_iso
+from .runtime import (
+    Runtime,
+    RuntimeError_,
+    Session,
+    _clip_probability_forecast,
+    _round,
+    _timestamp,
+    _validate_horizon,
+    now_iso,
+)
 
 Event = dict[str, Any]
 Callback = Callable[[Event], None]
@@ -83,12 +93,15 @@ class FeedbackTracker:
 
     def initialize(self, frame: pd.DataFrame, target: str) -> None:
         values = frame[target].to_numpy(dtype=float)
-        if values.size > 1:
-            self.naive_sum = float(np.sum(np.abs(np.diff(values))))
-            self.naive_n = int(values.size - 1)
-        if values.size:
-            self.last_key = frame.index[-1]
-            self.last_value = float(values[-1])
+        finite = np.isfinite(values)
+        clean = values[finite]
+        if clean.size > 1:
+            self.naive_sum = float(np.sum(np.abs(np.diff(clean))))
+            self.naive_n = int(clean.size - 1)
+        if clean.size:
+            last_pos = int(np.flatnonzero(finite)[-1])
+            self.last_key = frame.index[last_pos]
+            self.last_value = float(clean[-1])
 
     def register(
         self,
@@ -129,6 +142,8 @@ class FeedbackTracker:
                 for key, value in zip(
                     frame.index[np.asarray(mask)], values[np.asarray(mask)], strict=False
                 ):
+                    if not math.isfinite(float(value)):
+                        continue
                     new_rows.append((key, float(value)))
             previous = self.last_value
             for _key, value in new_rows:
@@ -151,6 +166,8 @@ class FeedbackTracker:
                 if not isinstance(loc, (int, np.integer)):
                     continue
                 actual = float(values[loc])
+                if not math.isfinite(actual):
+                    continue
                 info = self.pending.pop(key)
                 pred = float(info["value"])
                 error = pred - actual
@@ -383,6 +400,8 @@ class LiveRunner:
             if generation is None:
                 generation = self._generation
         forecast = engine.predict(self._horizon)
+        market = (series.meta or {}).get("market") or {}
+        forecast = _clip_probability_forecast(forecast, market, self._target)
         future = series.future_index(self._horizon)
         records: list[dict[str, Any]] = []
         for i in range(self._horizon):
@@ -413,7 +432,6 @@ class LiveRunner:
             else:
                 market_items = self._market_forecasts()
                 self._last_market_items = market_items
-        market = (series.meta or {}).get("market") or {}
         return {
             "event": "forecast",
             "model": self._ref,
@@ -443,25 +461,27 @@ class LiveRunner:
         if not self.options.save or self._series is None:
             return
         try:
-            self.runtime.store.save_engine(self._ref, engine, save_state=not self._is_adapter)
-            self.runtime.store.update(
+            self._manifest = self.runtime.store.save_engine(
                 self._ref,
-                params=engine.params,
-                horizon=self._horizon,
-                target=self._target,
-                freq=self._series.freq,
-                data={
-                    "source": self._series.source,
-                    "rows": self._series.n,
-                    "span": self._series.span,
-                    "freq": self._series.freq,
+                engine,
+                save_state=not self._is_adapter,
+                metadata={
+                    "params": engine.params,
+                    "horizon": self._horizon,
                     "target": self._target,
+                    "freq": self._series.freq,
+                    "data": {
+                        "source": self._series.source,
+                        "rows": self._series.n,
+                        "span": self._series.span,
+                        "freq": self._series.freq,
+                        "target": self._target,
+                    },
+                    "metrics": self._tracker.metrics(),
+                    "trained_at": now_iso(),
                 },
-                metrics=self._tracker.metrics(),
-                trained_at=now_iso(),
-                runs=int(self._manifest.get("runs") or 0) + 1,
+                bump_runs=True,
             )
-            self._manifest = self.runtime.store.read_manifest(self._ref)
             self._last_saved = True
         except Exception as exc:  # noqa: BLE001 - persistence must not kill the stream
             self._emit({"event": "error", "stage": "save", "error": str(exc)})
@@ -501,6 +521,11 @@ class LiveRunner:
             )
             try:
                 y = series.values(self._target)
+                if not np.all(np.isfinite(y)):
+                    raise DataError(
+                        f"target {self._target!r} contains missing or non-finite values; "
+                        "choose a fill policy other than 'none'"
+                    )
                 if engine.is_fitted and engine.supports_finetune:
                     result = engine.finetune(y, epochs=self.options.epochs, lr=self.options.lr)
                 else:
@@ -550,6 +575,8 @@ class LiveRunner:
     def _start_trainer(self) -> None:
         if not self.options.retrain:
             return
+        if self._trainer is not None and self._trainer.is_alive():
+            raise RuntimeError_("live runner trainer is still stopping")
         self._trainer_stop.clear()
         self._trainer = threading.Thread(target=self._train_loop, name="tfa-trainer", daemon=True)
         self._trainer.start()
@@ -561,7 +588,8 @@ class LiveRunner:
         if self._trainer is not None:
             timeout = min(float(self.options.train_timeout), 1.0)
             self._trainer.join(timeout=timeout)
-            self._trainer = None
+            if not self._trainer.is_alive():
+                self._trainer = None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -601,9 +629,7 @@ class LiveRunner:
                 if explicit_target:
                     raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
                 self._target = series.targets[0]
-            self._horizon = int(self.options.horizon or manifest.get("horizon") or 12)
-            if self._horizon <= 0:
-                raise DataError("horizon must be positive")
+            self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
             if self._is_adapter:
                 engine.params["horizon"] = max(
                     self._horizon, int(engine.params.get("horizon") or 0)
@@ -611,6 +637,11 @@ class LiveRunner:
                 if series.freq:
                     engine.params["freq"] = series.freq
             y = series.values(self._target)
+            if not np.all(np.isfinite(y)):
+                raise DataError(
+                    f"target {self._target!r} contains missing or non-finite values; "
+                    "choose a fill policy other than 'none'"
+                )
             if self.options.fit_initial or not engine.is_fitted:
                 engine.fit(y)
             else:

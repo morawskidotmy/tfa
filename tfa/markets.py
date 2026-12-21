@@ -509,7 +509,7 @@ def _get_json(
                     f"{service} API returned invalid JSON for {_short_url(url)}: {text[:200]!r}"
                 ) from exc
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            body = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
             if exc.code in _RETRY_STATUS and attempt + 1 < attempts:
                 _sleep(attempt)
                 continue

@@ -439,6 +439,54 @@ def test_live_runner_stop_during_fit_skips_trained(runtime, tmp_path: Path, monk
     assert "trained" not in kinds
 
 
+def test_live_runner_market_forecast_is_clipped_to_probability(runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    values = np.linspace(0.1, 0.95, 12)
+    frame = pd.DataFrame({"price": values}, index=index)
+    series = SeriesData(
+        frame=frame,
+        targets=["price"],
+        freq="D",
+        source="kalshi-market",
+        meta={"market": {"provider": "kalshi", "series_kind": "price"}},
+    )
+    events: list[dict] = []
+    options = LiveOptions(
+        model="drift",
+        source=series,
+        target="price",
+        horizon=4,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.12,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    for record in initial["forecast"]:
+        assert 0.0 <= record["value"] <= 1.0
+        assert 0.0 <= record["lower95"] <= record["upper95"] <= 1.0
+
+
+def test_live_tracker_ignores_non_finite_values():
+    tracker = FeedbackTracker()
+    history = _frame([1.0, 2.0, 3.0])
+    tracker.initialize(history, "sales")
+    future = pd.date_range("2026-01-01 03:00", periods=2, freq="h")
+    records = [
+        {"value": 3.5, "lower80": 3.0, "upper80": 4.0, "lower95": 2.5, "upper95": 4.5},
+        {"value": 4.5, "lower80": 4.0, "upper80": 5.0, "lower95": 3.5, "upper95": 5.5},
+    ]
+    tracker.register(future, Forecast(mean=np.array([3.5, 4.5])), records)
+    extended = pd.concat([history, _frame([np.nan, 4.0], start="2026-01-01 03:00")])
+    event = tracker.score(extended, "sales")
+    assert event is not None
+    metrics = tracker.metrics()
+    assert metrics["mae"] is not None and np.isfinite(metrics["mae"])
+    assert np.isfinite(metrics["mase"])
+    assert event["new_rows"] == 1
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

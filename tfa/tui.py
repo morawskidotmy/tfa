@@ -101,6 +101,8 @@ class TFAApp(App):
         self._catalog_models = []
         self._last_result: dict[str, Any] | None = None
         self.live_event: dict[str, Any] | None = None
+        self._forecast_seq = 0
+        self._train_seq = 0
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -405,51 +407,72 @@ class TFAApp(App):
         self._refresh_models()
         self._refresh_catalog(self.query_one("#catalog-filter", Input).value)
 
+    def _parse_horizon(self, text: str) -> int:
+        value = int(str(text).strip() or "12")
+        if value <= 0:
+            raise ValueError("horizon must be a positive integer")
+        return value
+
     def action_run_forecast(self) -> None:
         source = self.query_one("#source", Input).value.strip()
         model = self.query_one("#model", Input).value.strip() or "auto"
         target = self.query_one("#target", Input).value.strip() or None
         horizon = self.query_one("#horizon", Input).value.strip() or "12"
+        self._forecast_seq += 1
+        seq = self._forecast_seq
         self.query_one("#run", Button).disabled = True
-        self._forecast_worker(source, model, target, horizon)
+        self._forecast_worker(seq, source, model, target, horizon)
 
     def _enable_button(self, button_id: str) -> None:
         with contextlib.suppress(Exception):
             self.query_one(f"#{button_id}", Button).disabled = False
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, exclusive="forecast")
     def _forecast_worker(
-        self, source: str, model: str, target: str | None, horizon_text: str
+        self, seq: int, source: str, model: str, target: str | None, horizon_text: str
     ) -> None:
         try:
             if not source:
                 raise ValueError("choose a data source first")
-            horizon = int(horizon_text)
+            horizon = self._parse_horizon(horizon_text)
             result = self.runtime.forecast(
                 model, source, target=target, horizon=horizon, evaluate_=True
             )
-            self.call_from_thread(self._show_result, result)
+            if seq == self._forecast_seq:
+                self.call_from_thread(self._show_result, result)
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI
-            self.call_from_thread(self._log, Text(f"error: {exc}", style="red"))
-            self.call_from_thread(self._status, f"error: {exc}")
+            if seq == self._forecast_seq:
+                self.call_from_thread(self._log, Text(f"error: {exc}", style="red"))
+                self.call_from_thread(self._status, f"error: {exc}")
         finally:
-            self.call_from_thread(self._enable_button, "run")
+            if seq == self._forecast_seq:
+                self.call_from_thread(self._enable_button, "run")
 
     def action_train_model(self) -> None:
         source = self.query_one("#source", Input).value.strip()
         model = self.query_one("#model", Input).value.strip() or "auto"
         target = self.query_one("#target", Input).value.strip() or None
-        horizon = int(self.query_one("#horizon", Input).value.strip() or "12")
+        try:
+            horizon = self._parse_horizon(self.query_one("#horizon", Input).value.strip() or "12")
+        except ValueError as exc:
+            self._log(Text(f"error: {exc}", style="red"))
+            return
+        self._train_seq += 1
+        seq = self._train_seq
         self.query_one("#train", Button).disabled = True
-        self._train_worker(source, model, target, horizon)
+        self._train_worker(seq, source, model, target, horizon)
 
-    @work(thread=True, exclusive=True)
-    def _train_worker(self, source: str, model: str, target: str | None, horizon: int) -> None:
+    @work(thread=True, exclusive="train")
+    def _train_worker(
+        self, seq: int, source: str, model: str, target: str | None, horizon: int
+    ) -> None:
         try:
             if not source:
                 raise ValueError("choose a data source first")
             self.call_from_thread(self._log, Text(f"training {model}…", style="yellow"))
             result = self.runtime.train(model, source, target=target, horizon=horizon, save=True)
+            if seq != self._train_seq:
+                return
             self.call_from_thread(
                 self._log,
                 Text(
@@ -464,9 +487,11 @@ class TFAApp(App):
                 )
             self.call_from_thread(self._refresh_models)
         except Exception as exc:  # noqa: BLE001
-            self.call_from_thread(self._log, Text(f"train error: {exc}", style="red"))
+            if seq == self._train_seq:
+                self.call_from_thread(self._log, Text(f"train error: {exc}", style="red"))
         finally:
-            self.call_from_thread(self._enable_button, "train")
+            if seq == self._train_seq:
+                self.call_from_thread(self._enable_button, "train")
 
     def _pull_selected(self) -> None:
         table = self.query_one("#catalog-table", DataTable)
@@ -475,7 +500,7 @@ class TFAApp(App):
         entry = self._catalog_models[table.cursor_row]
         self._pull_worker(entry.id)
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, exclusive="pull")
     def _pull_worker(self, model_id: str) -> None:
         try:
             for event in self.runtime.pull(model_id, force=False):
@@ -505,7 +530,11 @@ class TFAApp(App):
             return
         model = self.query_one("#model", Input).value.strip() or "auto"
         target = self.query_one("#target", Input).value.strip() or None
-        horizon = int(self.query_one("#horizon", Input).value.strip() or "12")
+        try:
+            horizon = self._parse_horizon(self.query_one("#horizon", Input).value.strip() or "12")
+        except ValueError as exc:
+            self._live_log(Text(f"error: {exc}", style="red"))
+            return
         options = LiveOptions(
             model=model,
             source=source,
@@ -524,14 +553,16 @@ class TFAApp(App):
     @work(thread=True, exclusive="live")
     def _live_worker(self, runner: LiveRunner) -> None:
         def callback(event: dict[str, Any]) -> None:
-            self.call_from_thread(self._on_live_event, event)
+            if self.live_runner is runner:
+                self.call_from_thread(self._on_live_event, event)
 
         try:
             runner.run(callback)
         except Exception as exc:  # noqa: BLE001
-            self.call_from_thread(self._live_log, Text(f"live error: {exc}", style="red"))
+            if self.live_runner is runner:
+                self.call_from_thread(self._live_log, Text(f"live error: {exc}", style="red"))
         finally:
-            self.call_from_thread(self._live_finished)
+            self.call_from_thread(self._live_finished, runner)
 
     def _on_live_event(self, event: dict[str, Any]) -> None:
         kind = event.get("event")
@@ -596,7 +627,9 @@ class TFAApp(App):
         elif kind == "stopped":
             self._live_log(Text("live stopped", style="dim"))
 
-    def _live_finished(self) -> None:
+    def _live_finished(self, runner: LiveRunner | None = None) -> None:
+        if runner is not None and self.live_runner is not None and self.live_runner is not runner:
+            return
         self.live_runner = None
         self._set_active(None)
 

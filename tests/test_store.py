@@ -167,6 +167,67 @@ def test_manifest_writes_strict_json_and_no_temp_files(store: ModelStore, season
     assert store.read_manifest("copy")["name"] == "copy:latest"
 
 
+def test_hidden_and_dot_tags_rejected(store: ModelStore):
+    for ref in ("theta:..", "theta:.", "team/x:..", "foo/.hidden", "foo/.hidden:latest"):
+        with pytest.raises(StoreError):
+            normalize_ref(ref)
+        with pytest.raises(StoreError):
+            store.path_for(ref)
+    store.create("theta", "theta")
+    with pytest.raises(StoreError):
+        store.create("theta:..", "theta", force=True)
+    assert store.exists("theta")
+    assert len(store.list()) == 1
+
+
+def test_save_engine_rolls_back_weights_when_manifest_write_fails(
+    store: ModelStore, seasonal_y: np.ndarray, monkeypatch
+):
+    first = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    store.create("theta", "theta", first.params)
+    store.save_engine("theta", first)
+    expected = first.predict(5).mean
+
+    second = build_engine("theta", {"seasonality": 12}).fit(seasonal_y + 100)
+    real_write = store.write_manifest
+
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "write_manifest", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        store.save_engine("theta", second)
+    monkeypatch.setattr(store, "write_manifest", real_write)
+    loaded, manifest = store.load_engine("theta")
+    assert manifest["state_file"] == "weights.npz"
+    np.testing.assert_allclose(loaded.predict(5).mean, expected, rtol=1e-8)
+    assert list(store.path_for("theta").glob(".weights.backup-*")) == []
+
+
+def test_save_engine_clears_stale_weights_and_increments_runs(
+    store: ModelStore, seasonal_y: np.ndarray
+):
+    engine = build_engine("naive").fit(seasonal_y)
+    store.create("theta", "naive")
+    manifest = store.save_engine("theta", engine, bump_runs=True)
+    assert manifest["runs"] == 1
+    manifest = store.save_engine("theta", engine, bump_runs=True)
+    assert manifest["runs"] == 2
+    assert (store.path_for("theta") / "weights.npz").is_file()
+    manifest = store.save_engine("theta", engine, save_state=False)
+    assert manifest["state_file"] is None
+    assert not (store.path_for("theta") / "weights.npz").exists()
+
+
+def test_load_engine_with_params_keeps_stored_state(store: ModelStore, seasonal_y: np.ndarray):
+    engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    store.create("theta", "theta", engine.params)
+    store.save_engine("theta", engine)
+    loaded, _ = store.load_engine("theta", params={"seasonality": 12})
+    assert loaded.is_fitted
+    np.testing.assert_allclose(loaded.predict(5).mean, engine.predict(5).mean, rtol=1e-8)
+
+
 def test_lock_is_reentrant(store: ModelStore):
     with store.lock(), store.lock():
         store.create("inside", "naive")
