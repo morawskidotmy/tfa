@@ -24,6 +24,37 @@ def _bounded(name: str, params: dict, default: float) -> float:
     return float(np.clip(value, 0.001, 0.999))
 
 
+def _optimize_partial(
+    params: dict,
+    names: list[str],
+    values: list[float],
+    fn,
+    bounds: list[tuple[float, float]],
+    *,
+    passes: int,
+) -> list[float]:
+    free = [index for index, name in enumerate(names) if params.get(name) is None]
+    if not free:
+        return values
+
+    def objective(free_values: list[float]) -> float:
+        full = list(values)
+        for index, value in zip(free, free_values, strict=True):
+            full[index] = value
+        return float(fn(full))
+
+    optimized = coordinate_minimize(
+        objective,
+        [values[index] for index in free],
+        [bounds[index] for index in free],
+        passes=passes,
+    )
+    result = list(values)
+    for index, value in zip(free, optimized, strict=True):
+        result[index] = float(value)
+    return result
+
+
 class SESEngine(BaseEngine):
     name = "ses"
     family = "exponential-smoothing"
@@ -94,20 +125,18 @@ class HoltEngine(BaseEngine):
         return sse, fitted, level, trend
 
     def _fit(self, y: np.ndarray) -> None:
-        if self.params.get("alpha") is not None and self.params.get("beta") is not None:
-            alpha = _bounded("alpha", self.params, 0.3)
-            beta = _bounded("beta", self.params, 0.1)
-        else:
-            start = [
-                _bounded("alpha", self.params, 0.3),
-                _bounded("beta", self.params, 0.1),
-            ]
-            alpha, beta = coordinate_minimize(
-                lambda p: self._run(y, p[0], p[1])[0],
-                start,
-                [(0.001, 0.999), (0.001, 0.999)],
-                passes=3,
-            )
+        start = [
+            _bounded("alpha", self.params, 0.3),
+            _bounded("beta", self.params, 0.1),
+        ]
+        alpha, beta = _optimize_partial(
+            self.params,
+            ["alpha", "beta"],
+            start,
+            lambda p: self._run(y, p[0], p[1])[0],
+            [(0.001, 0.999), (0.001, 0.999)],
+            passes=3,
+        )
         self.alpha_, self.beta_ = float(alpha), float(beta)
         _, self.fitted_, self.level_, self.trend_ = self._run(y, self.alpha_, self.beta_)
 
@@ -209,27 +238,33 @@ class HoltWintersEngine(BaseEngine):
             sample = y[-4096:]
 
         if m < 2:
-            alpha = _bounded("alpha", self.params, 0.3)
-            beta = _bounded("beta", self.params, 0.1)
-            if self.params.get("alpha") is None or self.params.get("beta") is None:
-                alpha, beta = coordinate_minimize(
-                    lambda p: self._run(sample, p[0], p[1], 0.0, 1, "add")[0],
-                    [alpha, beta],
-                    [(0.001, 0.999), (0.001, 0.999)],
-                    passes=2,
-                )
+            start = [
+                _bounded("alpha", self.params, 0.3),
+                _bounded("beta", self.params, 0.1),
+            ]
+            alpha, beta = _optimize_partial(
+                self.params,
+                ["alpha", "beta"],
+                start,
+                lambda p: self._run(sample, p[0], p[1], 0.0, 1, "add")[0],
+                [(0.001, 0.999), (0.001, 0.999)],
+                passes=2,
+            )
             gamma = 0.0
         else:
-            alpha = _bounded("alpha", self.params, 0.3)
-            beta = _bounded("beta", self.params, 0.05)
-            gamma = _bounded("gamma", self.params, 0.1)
-            if any(self.params.get(k) is None for k in ("alpha", "beta", "gamma")):
-                alpha, beta, gamma = coordinate_minimize(
-                    lambda p: self._run(sample, p[0], p[1], p[2], m, mode)[0],
-                    [alpha, beta, gamma],
-                    [(0.001, 0.999), (0.001, 0.999), (0.001, 0.999)],
-                    passes=2,
-                )
+            start = [
+                _bounded("alpha", self.params, 0.3),
+                _bounded("beta", self.params, 0.05),
+                _bounded("gamma", self.params, 0.1),
+            ]
+            alpha, beta, gamma = _optimize_partial(
+                self.params,
+                ["alpha", "beta", "gamma"],
+                start,
+                lambda p: self._run(sample, p[0], p[1], p[2], m, mode)[0],
+                [(0.001, 0.999), (0.001, 0.999), (0.001, 0.999)],
+                passes=2,
+            )
         self.alpha_, self.beta_, self.gamma_ = float(alpha), float(beta), float(gamma)
         _, self.fitted_, self.level_, self.trend_, self.seasons_, self.seasonal_mode_ = self._run(
             y, self.alpha_, self.beta_, self.gamma_, m, mode
@@ -299,13 +334,14 @@ class CrostonEngine(BaseEngine):
         rate = z / max(p, 1e-9)
         fitted[0] = rate
         sse = 0.0
-        last = 0
+        last = int(nonzero[0])
         for t in range(1, n):
             if y[t] > 0:
-                gap = t - last if last else 1
                 z += alpha * (y[t] - z)
-                p += alpha * (gap - p)
-                last = t
+                if t != last:
+                    gap = t - last
+                    p += alpha * (gap - p)
+                    last = t
                 rate = z / max(p, 1e-9)
             fitted[t] = rate
             sse += (y[t] - rate) ** 2
@@ -318,7 +354,7 @@ class CrostonEngine(BaseEngine):
         self.alpha_ = float(alpha)
         _, self.fitted_, self.z_, self.p_ = self._run(y, self.alpha_)
         nonzero = np.flatnonzero(y > 0)
-        self.last_idx_ = int(nonzero[-1]) if nonzero.size else 0
+        self.last_idx_ = int(nonzero[-1]) if nonzero.size else None
 
     def _predict(self, horizon: int) -> np.ndarray:
         rate = self.z_ / max(self.p_, 1e-9)
@@ -334,9 +370,10 @@ class CrostonEngine(BaseEngine):
         for offset, value in enumerate(values[self.n_obs_ :]):
             if value > 0:
                 t = self.n_obs_ + offset
-                gap = t - self.last_idx_ if self.last_idx_ else 1
                 z += self.alpha_ * (value - z)
-                p += self.alpha_ * (gap - p)
+                if self.last_idx_ is not None:
+                    gap = t - self.last_idx_
+                    p += self.alpha_ * (gap - p)
                 self.last_idx_ = t
         self.z_, self.p_ = float(z), float(p)
         self.n_obs_ = int(values.size)

@@ -108,6 +108,12 @@ def test_print_forecast_with_line_chart():
     console = Console(file=buffer, force_terminal=False, width=100)
     print_forecast(console, {**result, "history": {"values": [1, 2, 3]}}, chart="bars")
     assert "▇" in buffer.getvalue()
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, width=100)
+    print_forecast(console, result, chart="both")
+    combined = buffer.getvalue()
+    assert "▇" in combined
+    assert "history" in combined and "forecast" in combined
 
 
 def test_line_chart_has_readable_time_axis():

@@ -274,6 +274,24 @@ def test_theta_multiplicative_decomposition(seasonal_y: np.ndarray):
     assert fc.max() > fc.min()
 
 
+def test_croston_does_not_let_first_demand_corrupt_interval():
+    y = np.array([0, 0, 5, 0, 0, 0, 7, 0], dtype=float)
+    engine = build_engine("croston", {"alpha": 0.5}).fit(y)
+    assert engine.p_ == pytest.approx(4.0)
+    assert engine.last_idx_ == 6
+
+
+def test_smoothing_respects_partial_parameter_overrides():
+    y = 10 + np.arange(60, dtype=float) * 0.5 + 3 * np.sin(2 * np.pi * np.arange(60) / 12)
+    holt = build_engine("holt", {"alpha": 0.5}).fit(y)
+    assert holt.alpha_ == pytest.approx(0.5)
+    assert 0.001 <= holt.beta_ <= 0.999
+    hw = build_engine("holt_winters", {"seasonality": 12, "alpha": 0.5, "beta": 0.2}).fit(y)
+    assert hw.alpha_ == pytest.approx(0.5)
+    assert hw.beta_ == pytest.approx(0.2)
+    assert hw.gamma_ > 0
+
+
 def test_croston_handles_zeros_and_all_zero():
     intermittent = np.array([0, 0, 5, 0, 0, 0, 3, 0, 0, 7, 0, 0, 0, 0] * 2, dtype=float)
     engine = build_engine("croston").fit(intermittent)

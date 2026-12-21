@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from . import markets
 from .data import DataError, SeriesData, load_data
 from .runtime import (
     MAX_EPOCHS,
@@ -301,6 +302,12 @@ def _signature(frame: pd.DataFrame) -> str:
     return hashlib.sha1(hashed.tobytes(), usedforsecurity=False).hexdigest()
 
 
+def _is_market_source(source: Any) -> bool:
+    if isinstance(source, dict):
+        source = source.get("source")
+    return isinstance(source, str) and markets.is_market_url(source)
+
+
 class LiveRunner:
     def __init__(self, runtime: Runtime, options: LiveOptions, session: Session | None = None):
         self.runtime = runtime
@@ -313,6 +320,9 @@ class LiveRunner:
         self._trainer_stop = threading.Event()
         self._trainer: threading.Thread | None = None
         self._training = False
+        self._train_requested = 0
+        self._train_completed = 0
+        self._debouncing = False
         self._generation = 0
         self._updates = 0
         self._signature: str | None = None
@@ -368,9 +378,14 @@ class LiveRunner:
                     return self._series
             except (OSError, TypeError):
                 pass
+        target = self.options.target
+        if target and _is_market_source(source):
+            # Keep every candidate column in memory; the explicit target is
+            # selected for scoring/forecasting after loading.
+            target = None
         series = load_data(
             source,
-            target=self.options.target,
+            target=target,
             fill=self.options.fill,
             freq=self.options.freq,
             time_column=self.options.time_column,
@@ -542,22 +557,42 @@ class LiveRunner:
             triggered = self._train_event.wait(0.25)
             if self._trainer_stop.is_set():
                 break
-            if not triggered:
-                continue
             self._train_event.clear()
+            if self._trainer_stop.is_set() or self.stop_event.is_set():
+                break
+            if not triggered:
+                with self._state_lock:
+                    has_pending = self._train_requested > self._train_completed
+                if not has_pending:
+                    continue
+            else:
+                with self._state_lock:
+                    has_pending = self._train_requested > self._train_completed
+                if not has_pending:
+                    continue
             if self.options.retrain_interval > 0:
                 remaining = self.options.retrain_interval - (time.monotonic() - self._last_train)
-                if remaining > 0 and self.stop_event.wait(remaining):
-                    break
+                if remaining > 0:
+                    with self._state_lock:
+                        self._debouncing = True
+                    stopped = self.stop_event.wait(remaining)
+                    with self._state_lock:
+                        self._debouncing = False
+                    if stopped:
+                        break
             if self._trainer_stop.is_set() or self.stop_event.is_set():
                 break
             with self._state_lock:
+                requested = self._train_requested
+                if requested <= self._train_completed:
+                    continue
                 engine = self._engine.clone() if self._engine is not None else None
                 series = self._series
                 generation = self._generation
-            if engine is None or series is None:
-                continue
-            self._training = True
+                self._train_completed = requested
+                if engine is None or series is None:
+                    continue
+                self._training = True
             started = time.perf_counter()
             self._last_train = time.monotonic()
             self._emit(
@@ -630,6 +665,10 @@ class LiveRunner:
             return
         if self._trainer is not None and self._trainer.is_alive():
             raise RuntimeError_("live runner trainer is still stopping")
+        with self._state_lock:
+            self._train_requested = 0
+            self._train_completed = 0
+            self._debouncing = False
         self._trainer_stop.clear()
         self._trainer = threading.Thread(target=self._train_loop, name="tfa-trainer", daemon=True)
         self._trainer.start()
@@ -757,7 +796,9 @@ class LiveRunner:
                     # Start the replacement fit on the new data *before* we
                     # compute, so prediction and training overlap. The captured
                     # engine is still the old one; the swap happens later.
-                    self._train_event.set()
+                    with self._state_lock:
+                        self._train_requested += 1
+                        self._train_event.set()
                 self._updates += 1
                 self._emit(
                     self._make_forecast(
@@ -770,11 +811,13 @@ class LiveRunner:
                 )
             if self.options.retrain and self.options.max_updates:
                 deadline = time.monotonic() + min(30.0, self.options.train_timeout)
-                while (
-                    (self._training or self._train_event.is_set())
-                    and not stop.is_set()
-                    and time.monotonic() < deadline
-                ):
+                while not stop.is_set() and time.monotonic() < deadline:
+                    with self._state_lock:
+                        pending = self._training or (
+                            self._train_requested > self._train_completed and not self._debouncing
+                        )
+                    if not pending:
+                        break
                     if stop.wait(0.05):
                         break
         except Exception as exc:  # noqa: BLE001 - surface a final error event

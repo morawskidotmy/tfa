@@ -247,6 +247,22 @@ def test_create_without_training_and_force(runtime: Runtime, tmp_path: Path):
     assert runtime.store.read_manifest("recipe2")["state_file"] is None
 
 
+def test_create_without_training_preserves_recipe_defaults(runtime: Runtime, csv_path: Path):
+    text = "FROM theta\nTARGET sales\nHORIZON 7\nFREQ MS\nPARAM seasonality 12\n"
+    runtime.create("recipe3", text, train=False)
+    manifest = runtime.store.read_manifest("recipe3")
+    assert manifest["target"] == "sales"
+    assert manifest["horizon"] == 7
+    assert manifest["freq"] == "MS"
+    forecast = runtime.forecast("recipe3", csv_path, evaluate_=False)
+    assert forecast["target"] == "sales"
+    assert forecast["horizon"] == 7
+    assert len(forecast["values"]) == 7
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.create("bad-horizon", "FROM theta\nHORIZON 100000\n", train=False)
+    assert not runtime.store.exists("bad-horizon")
+
+
 def test_create_unknown_base(runtime: Runtime):
     with pytest.raises(UnknownModelError):
         runtime.create("x", "FROM nope-not-real\n", train=False)

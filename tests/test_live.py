@@ -506,6 +506,111 @@ def test_live_options_reject_bad_values():
             LiveOptions(model="naive", source="x.csv", **kwargs)
 
 
+def test_live_market_explicit_target_keeps_all_candidates(runtime, monkeypatch):
+    import tfa.live as live_module
+
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+                "candidate_count": 3,
+            }
+        },
+    )
+    seen_targets: list[object] = []
+
+    def fake_load(source, **kwargs):
+        seen_targets.append(kwargs.get("target"))
+        return series
+
+    monkeypatch.setattr(live_module, "load_data", fake_load)
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source="https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28",
+        target="Jon Ossoff",
+        interval=0.05,
+        horizon=2,
+        retrain=False,
+        save=False,
+        duration=0.12,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert seen_targets and all(target is None for target in seen_targets)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "Jon Ossoff"
+    assert len(initial["market_items"]) == 3
+
+
+def test_live_trainer_sequence_dedupes_debounced_requests(runtime, monkeypatch):
+    from tfa.models import build_engine
+
+    index = pd.date_range("2026-01-01", periods=48, freq="h")
+    frame = pd.DataFrame({"sales": np.linspace(100, 130, 48)}, index=index)
+    series = SeriesData(frame=frame, targets=["sales"], freq="h", source="memory")
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=True,
+        retrain_interval=0.2,
+        save=False,
+    )
+    engine = build_engine("naive").fit(frame["sales"].to_numpy())
+    runner = LiveRunner(runtime, options)
+    runner._engine = engine
+    runner._series = series
+    runner._ref = "naive:latest"
+    runner._target = "sales"
+    runner._horizon = 2
+    runner._manifest = {"name": "naive:latest"}
+    events: list[dict] = []
+    runner._callback = events.append
+    runner._start_trainer()
+
+    def request():
+        with runner._state_lock:
+            runner._train_requested += 1
+            runner._train_event.set()
+
+    def wait_for(predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    try:
+        request()
+        assert wait_for(lambda: sum(e["event"] == "trained" for e in events) == 1)
+        request()
+        time.sleep(0.05)
+        request()
+        assert wait_for(lambda: sum(e["event"] == "trained" for e in events) == 2)
+        time.sleep(0.3)
+        assert sum(e["event"] == "training" for e in events) == 2
+    finally:
+        runner._stop_trainer()
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

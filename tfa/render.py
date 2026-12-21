@@ -591,13 +591,13 @@ def print_forecast(
                 console.print(Text(rendered), soft_wrap=True)
         elif chart == "spark" and item.get("history") and not resolved:
             blocks.append(spark_panel(item["history"].get("values"), item.get("values"), width=56))
-        if not is_multi_market and chart == "bars" and not resolved:
+        if not is_multi_market and chart in {"bars", "both"} and not resolved:
             bars = termgraph_forecast(item.get("forecast") or [], width=chart_width)
             if bars:
                 blocks.append(Text(bars))
             else:
                 blocks.append(Text("chart unavailable for these values", style="dim"))
-        elif chart == "bars" and resolved:
+        elif chart in {"bars", "both"} and resolved:
             blocks.append(Text("chart omitted: market is closed/resolved", style="yellow"))
         blocks.append(metrics_line(item.get("metrics")))
         warnings = item.get("warnings") or []

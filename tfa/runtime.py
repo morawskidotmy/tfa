@@ -439,6 +439,10 @@ class Runtime:
         merged = {**entry.params, **recipe.params, **(params or {})}
         _validate_params(merged)
         _validate_limits(merged)
+        effective_target = target if target is not None else recipe.target
+        effective_horizon = horizon if horizon is not None else recipe.horizon
+        if effective_horizon is not None:
+            effective_horizon = _validate_horizon(effective_horizon)
         name = normalize_ref(name)
         with self._name_lock(name):
             return self._create_locked(
@@ -447,8 +451,8 @@ class Runtime:
                 merged,
                 recipe,
                 data=data,
-                target=target,
-                horizon=horizon,
+                target=effective_target,
+                horizon=effective_horizon,
                 force=force,
                 train=train,
             )
@@ -495,6 +499,10 @@ class Runtime:
                     display=entry.label,
                     source="modelfile",
                     modelfile=recipe.raw,
+                    target=target,
+                    horizon=horizon,
+                    freq=recipe.freq,
+                    fill=recipe.fill,
                 )
                 model_path = self.store.path_for(name)
                 (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
@@ -518,8 +526,8 @@ class Runtime:
                 trained = self.train(
                     name,
                     source,
-                    target=target or recipe.target,
-                    horizon=horizon if horizon is not None else recipe.horizon,
+                    target=target,
+                    horizon=horizon,
                     params=None,
                     fill=recipe.fill or "interpolate",
                     freq=recipe.freq,
