@@ -91,6 +91,32 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _bool_field(body: dict[str, Any], key: str, default: bool = False) -> bool:
+    if key not in body or body[key] is None:
+        return default
+    value = body[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def _bool_alias(body: dict[str, Any], primary: str, alias: str, default: bool = False) -> bool:
+    if primary in body and body[primary] is not None:
+        return _bool_field(body, primary, default)
+    if alias in body and body[alias] is not None:
+        return _bool_field(body, alias, default)
+    return default
+
+
+def _params_field(body: dict[str, Any]) -> dict[str, Any] | None:
+    if "params" not in body or body["params"] is None:
+        return None
+    value = body["params"]
+    if not isinstance(value, dict):
+        raise ValueError("params must be a JSON object")
+    return value
+
+
 def _check_json_finite(value: Any) -> None:
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -319,11 +345,14 @@ class TFAHandler(BaseHTTPRequestHandler):
                 self._json({"models": self._tags()})
             elif path == "/api/pull":
                 self._required(body, "name", "model")
+                _bool_field(body, "force", False)
                 self._stream(self._pull(body))
             elif path == "/api/create":
                 self._required(body, "name")
                 if not (body.get("modelfile") or body.get("modelfile_text")):
                     raise ValueError("modelfile text is required")
+                _bool_field(body, "force", False)
+                _bool_field(body, "train", True)
                 self._stream(self._create(body))
             elif path == "/api/delete":
                 name = self._required(body, "name", "model")
@@ -440,7 +469,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         name = self._required(body, "name", "model")
         yield {"status": "pulling manifest", "model": name}
         try:
-            yield from self.runtime.pull(name, force=bool(body.get("force")))
+            yield from self.runtime.pull(name, force=_bool_field(body, "force", False))
         except Exception as exc:  # noqa: BLE001
             yield {"error": str(exc), "success": False}
 
@@ -457,9 +486,9 @@ class TFAHandler(BaseHTTPRequestHandler):
                 data=self._data(body),
                 target=body.get("target"),
                 horizon=body.get("horizon"),
-                params=body.get("params") or None,
-                force=bool(body.get("force")),
-                train=bool(body.get("train", True)),
+                params=_params_field(body),
+                force=_bool_field(body, "force", False),
+                train=_bool_field(body, "train", True),
                 base_dir=body.get("base_dir"),
             )
             manifest = result.get("manifest") or {}
@@ -489,14 +518,14 @@ class TFAHandler(BaseHTTPRequestHandler):
                 data,
                 target=body.get("target"),
                 horizon=body.get("horizon"),
-                params=body.get("params") or None,
-                fit=bool(body.get("fit", True)),
-                evaluate_=bool(body.get("evaluate", body.get("evaluate_", True))),
-                save=bool(body.get("save", False)),
+                params=_params_field(body),
+                fit=_bool_field(body, "fit", True),
+                evaluate_=_bool_alias(body, "evaluate", "evaluate_", True),
+                save=_bool_field(body, "save", False),
                 fill=body.get("fill", "interpolate"),
                 freq=body.get("freq"),
                 time_column=body.get("time_column"),
-                include_history=bool(body.get("history", body.get("include_history", True))),
+                include_history=_bool_alias(body, "history", "include_history", True),
                 session=session,
             )
         result["session_id"] = session.id
@@ -534,15 +563,15 @@ class TFAHandler(BaseHTTPRequestHandler):
                 data,
                 target=body.get("target"),
                 horizon=body.get("horizon"),
-                params=body.get("params") or None,
+                params=_params_field(body),
                 holdout=body.get("holdout"),
                 epochs=body.get("epochs"),
                 lr=body.get("lr"),
                 fill=body.get("fill", "interpolate"),
                 freq=body.get("freq"),
                 time_column=body.get("time_column"),
-                save=bool(body.get("save", True)),
-                from_scratch=bool(body.get("from_scratch", True)),
+                save=_bool_field(body, "save", True),
+                from_scratch=_bool_field(body, "from_scratch", True),
                 session=session,
             )
         result.pop("manifest", None)
@@ -554,24 +583,29 @@ class TFAHandler(BaseHTTPRequestHandler):
         source = self._data(body)
         if source is None:
             source = self._manifest_data(model)
+
+        def option(key: str, default: Any) -> Any:
+            value = body.get(key)
+            return default if value is None else value
+
         options = LiveOptions(
             model=model,
             source=source,
             target=body.get("target"),
             horizon=body.get("horizon"),
-            interval=float(body.get("interval") or 2.0),
-            retrain=bool(body.get("retrain", True)),
-            retrain_interval=float(body.get("retrain_interval") or 0.0),
+            interval=option("interval", 2.0),
+            retrain=_bool_field(body, "retrain", True),
+            retrain_interval=option("retrain_interval", 0.0),
             epochs=body.get("epochs"),
             lr=body.get("lr"),
             fill=body.get("fill", "interpolate"),
             freq=body.get("freq"),
             time_column=body.get("time_column"),
-            save=bool(body.get("save", True)),
-            fit_initial=bool(body.get("fit_initial", True)),
+            save=_bool_field(body, "save", True),
+            fit_initial=_bool_field(body, "fit_initial", True),
             emit=body.get("emit", "change"),
-            max_updates=int(body.get("max_updates") or 0),
-            duration=float(body.get("duration") or 0.0),
+            max_updates=option("max_updates", 0),
+            duration=option("duration", 0.0),
             market_series=body.get("market_series"),
             market_limit=body.get("market_limit"),
             market_start=body.get("market_start"),

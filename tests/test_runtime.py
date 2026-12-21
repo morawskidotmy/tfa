@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import numpy as np
@@ -321,6 +322,81 @@ def test_forecast_adapter_save_does_not_persist_state(runtime: Runtime, csv_path
     manifest = runtime.store.read_manifest("chronos-2")
     assert manifest["state_file"] is None
     assert not (runtime.store.path_for("chronos-2") / "weights.npz").exists()
+
+
+def test_validation_runs_before_auto_pull(runtime: Runtime, csv_path: Path):
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.forecast("theta", csv_path, horizon=0)
+    assert not runtime.store.exists("theta")
+    with pytest.raises(DataError):
+        runtime.forecast("theta", csv_path, target="missing")
+    assert not runtime.store.exists("theta")
+    with pytest.raises(RuntimeError, match="epochs"):
+        runtime.train("mlp", csv_path, horizon=2, epochs=200000, save=False)
+    assert not runtime.store.exists("mlp")
+    with pytest.raises(RuntimeError, match="holdout"):
+        runtime.train("theta", csv_path, horizon=2, holdout=True, save=False)
+    assert not runtime.store.exists("theta")
+
+
+def test_strict_param_types_and_ranges(runtime: Runtime, csv_path: Path):
+    for params in (
+        {"lags": 2.5},
+        {"lags": True},
+        {"epochs": True},
+        {"hidden": [4.5]},
+        {"horizon": 1e9},
+        {"alpha": -1},
+        {"p": 2.5},
+        {"windows": 2.5},
+        {"batch_size": True},
+    ):
+        with pytest.raises(RuntimeError):
+            runtime.forecast("theta", csv_path, horizon=2, params=params)
+    assert not runtime.store.exists("theta")
+
+
+def test_create_does_not_hold_store_lock_while_training(
+    runtime: Runtime, csv_path: Path, monkeypatch
+):
+    import threading
+
+    runtime.train("theta", csv_path, horizon=2, save=True)
+    entered = threading.Event()
+    release = threading.Event()
+    real_train = runtime.train
+
+    def slow_train(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=3)
+        return real_train(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "train", slow_train)
+    errors: list[Exception] = []
+
+    def create_worker():
+        try:
+            runtime.create(
+                "slow",
+                f"FROM theta\nTARGET sales\nTRAIN {csv_path}\n",
+                train=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=create_worker)
+    thread.start()
+    try:
+        assert entered.wait(timeout=2)
+        started = time.monotonic()
+        loaded, _ = runtime.store.load_engine("theta")
+        assert loaded.is_fitted
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not errors
+    assert runtime.store.exists("slow")
 
 
 def test_forecast_fill_none_rejects_missing_values(runtime: Runtime, tmp_path: Path):

@@ -132,6 +132,39 @@ def _validate_params(value: Any, label: str = "params") -> None:
             _validate_params(item, f"{label}[{index}]")
 
 
+def _strict_int(value: Any, label: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise RuntimeError_(f"{label} must be an integer")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise RuntimeError_(f"{label} must be an integer")
+        number = int(value)
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            raise RuntimeError_(f"{label} must be an integer") from exc
+    else:
+        raise RuntimeError_(f"{label} must be an integer")
+    if number < minimum or number > maximum:
+        raise RuntimeError_(f"{label} must be between {minimum} and {maximum}")
+    return number
+
+
+def _strict_number(value: Any, label: str) -> float:
+    if value is None or isinstance(value, bool):
+        raise RuntimeError_(f"{label} must be a finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError_(f"{label} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise RuntimeError_(f"{label} must be finite")
+    return number
+
+
 def _validate_limits(params: dict[str, Any] | None) -> None:
     if params is None:
         return
@@ -140,12 +173,7 @@ def _validate_limits(params: dict[str, Any] | None) -> None:
     if not params:
         return
     if params.get("lags") is not None:
-        try:
-            lags = int(params["lags"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.lags must be an integer") from exc
-        if lags < 0 or lags > MAX_LAGS:
-            raise RuntimeError_(f"params.lags must be between 0 and {MAX_LAGS}")
+        _strict_int(params["lags"], "params.lags", minimum=0, maximum=MAX_LAGS)
     if params.get("hidden") is not None:
         raw_hidden = params["hidden"]
         if isinstance(raw_hidden, str):
@@ -157,56 +185,50 @@ def _validate_limits(params: dict[str, Any] | None) -> None:
         if len(parts) > MAX_HIDDEN_LAYERS:
             raise RuntimeError_(f"params.hidden may have at most {MAX_HIDDEN_LAYERS} layers")
         for part in parts:
-            try:
-                width = int(part)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise RuntimeError_("params.hidden widths must be integers") from exc
-            if width < 1 or width > MAX_HIDDEN_WIDTH:
-                raise RuntimeError_(
-                    f"params.hidden widths must be between 1 and {MAX_HIDDEN_WIDTH}"
-                )
+            _strict_int(part, "params.hidden width", minimum=1, maximum=MAX_HIDDEN_WIDTH)
     if params.get("batch_size") is not None:
-        try:
-            batch_size = int(params["batch_size"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.batch_size must be an integer") from exc
-        if batch_size < 1 or batch_size > MAX_BATCH_SIZE:
-            raise RuntimeError_(f"params.batch_size must be between 1 and {MAX_BATCH_SIZE}")
+        _strict_int(params["batch_size"], "params.batch_size", minimum=1, maximum=MAX_BATCH_SIZE)
     if params.get("fourier") is not None:
-        try:
-            fourier = int(params["fourier"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.fourier must be an integer") from exc
-        if fourier < 0 or fourier > MAX_FOURIER:
-            raise RuntimeError_(f"params.fourier must be between 0 and {MAX_FOURIER}")
+        _strict_int(params["fourier"], "params.fourier", minimum=0, maximum=MAX_FOURIER)
     if params.get("seasonality") is not None:
-        try:
-            seasonality = int(params["seasonality"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.seasonality must be an integer") from exc
-        if seasonality < 0 or seasonality > MAX_SEASONALITY:
-            raise RuntimeError_(f"params.seasonality must be between 0 and {MAX_SEASONALITY}")
+        _strict_int(params["seasonality"], "params.seasonality", minimum=0, maximum=MAX_SEASONALITY)
     if params.get("changepoints") is not None:
-        try:
-            count = int(params["changepoints"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.changepoints must be an integer") from exc
-        if count < 0 or count > MAX_CHANGEPOINTS:
-            raise RuntimeError_(f"params.changepoints must be between 0 and {MAX_CHANGEPOINTS}")
+        _strict_int(
+            params["changepoints"],
+            "params.changepoints",
+            minimum=0,
+            maximum=MAX_CHANGEPOINTS,
+        )
     if params.get("epochs") is not None:
-        try:
-            epochs = int(params["epochs"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.epochs must be an integer") from exc
-        if epochs < 0 or epochs > MAX_EPOCHS:
-            raise RuntimeError_(f"params.epochs must be between 0 and {MAX_EPOCHS}")
+        _strict_int(params["epochs"], "params.epochs", minimum=0, maximum=MAX_EPOCHS)
     if params.get("lr") is not None:
-        try:
-            lr = float(params["lr"])
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError_("params.lr must be a finite number") from exc
-        if not math.isfinite(lr) or lr <= 0 or lr > 10:
+        lr = _strict_number(params["lr"], "params.lr")
+        if lr <= 0 or lr > 10:
             raise RuntimeError_("params.lr must be a finite number in (0, 10]")
+    if params.get("horizon") is not None:
+        _strict_int(params["horizon"], "params.horizon", minimum=1, maximum=MAX_HORIZON)
+    for key in ("p", "d", "q"):
+        if params.get(key) is not None:
+            _strict_int(params[key], f"params.{key}", minimum=-1, maximum=10)
+    if params.get("seasonal_d") is not None:
+        _strict_int(params["seasonal_d"], "params.seasonal_d", minimum=0, maximum=2)
+    for key in ("alpha", "beta", "gamma", "theta"):
+        if params.get(key) is not None:
+            number = _strict_number(params[key], f"params.{key}")
+            if number < 0 or number > 1e9:
+                raise RuntimeError_(f"params.{key} must be between 0 and 1e9")
+    if params.get("holdout") is not None:
+        number = _strict_number(params["holdout"], "params.holdout")
+        if number < 0 or number > 1e9:
+            raise RuntimeError_("params.holdout must be between 0 and 1e9")
+    for key, upper in (
+        ("windows", 100),
+        ("context", 100000),
+        ("num_samples", 1000),
+        ("input_size", 100000),
+    ):
+        if params.get(key) is not None:
+            _strict_int(params[key], f"params.{key}", minimum=0, maximum=upper)
 
 
 def _clip_probability_forecast(forecast, market_meta: dict[str, Any] | None, target: str):
@@ -408,14 +430,14 @@ class Runtime:
         _validate_params(merged)
         _validate_limits(merged)
         name = normalize_ref(name)
+        model_path = self.store.path_for(name)
+        backup_dir: Path | None = None
+        backup_path: Path | None = None
         with self.store.lock():
             model_path = self.store.path_for(name)
             existed = model_path.exists()
             if existed and not force:
                 raise ModelExists(f"model {name!r} already exists (use --force to overwrite)")
-            backup_dir: Path | None = None
-            backup_path: Path | None = None
-            succeeded = False
             try:
                 if existed:
                     backup_dir = Path(
@@ -440,24 +462,6 @@ class Runtime:
                 )
                 model_path = self.store.path_for(name)
                 (model_path / "Modelfile").write_text(recipe.raw, encoding="utf-8")
-
-                source = data if data is not None else recipe.train
-                result: Json = {"manifest": manifest}
-                if train and source is not None:
-                    trained = self.train(
-                        name,
-                        source,
-                        target=target or recipe.target,
-                        horizon=horizon if horizon is not None else recipe.horizon,
-                        params=None,
-                        fill=recipe.fill or "interpolate",
-                        freq=recipe.freq,
-                        save=True,
-                        from_scratch=True,
-                    )
-                    result.update(trained)
-                succeeded = True
-                return result
             except BaseException:
                 if self.store.exists(name):
                     target_path = self.store.path_for(name)
@@ -467,8 +471,41 @@ class Runtime:
                     if model_path.exists():
                         shutil.rmtree(model_path, ignore_errors=True)
                     os.replace(backup_path, model_path)
+                if backup_dir is not None and not (backup_dir / "model").exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
                 raise
-            finally:
+        succeeded = False
+        try:
+            source = data if data is not None else recipe.train
+            result: Json = {"manifest": manifest}
+            if train and source is not None:
+                trained = self.train(
+                    name,
+                    source,
+                    target=target or recipe.target,
+                    horizon=horizon if horizon is not None else recipe.horizon,
+                    params=None,
+                    fill=recipe.fill or "interpolate",
+                    freq=recipe.freq,
+                    save=True,
+                    from_scratch=True,
+                )
+                result.update(trained)
+            succeeded = True
+            return result
+        except BaseException:
+            with self.store.lock():
+                if self.store.exists(name):
+                    target_path = self.store.path_for(name)
+                    if target_path.exists():
+                        shutil.rmtree(target_path, ignore_errors=True)
+                if backup_path is not None and backup_path.exists():
+                    if model_path.exists():
+                        shutil.rmtree(model_path, ignore_errors=True)
+                    os.replace(backup_path, model_path)
+            raise
+        finally:
+            with self.store.lock():
                 if backup_dir is not None and (succeeded or not (backup_dir / "model").exists()):
                     shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -592,6 +629,22 @@ class Runtime:
         )
         _validate_params(params)
         _validate_limits(params)
+        if horizon is not None:
+            horizon = _validate_horizon(horizon)
+        if target is not None and str(target).lower() != "all":
+            missing = [
+                name for name in _split_targets(str(target)) if name not in series.frame.columns
+            ]
+            if missing:
+                raise DataError(
+                    f"target column(s) {', '.join(missing)} not in {list(series.frame.columns)}"
+                )
+        for col in series.frame.columns:
+            if not np.all(np.isfinite(series.values(col))):
+                raise DataError(
+                    f"target {col!r} contains missing or non-finite values; "
+                    "choose a fill policy other than 'none'"
+                )
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
@@ -782,6 +835,43 @@ class Runtime:
             if isinstance(data, SeriesData)
             else load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         )
+        _validate_params(params)
+        _validate_limits(params)
+        if horizon is not None:
+            horizon = _validate_horizon(horizon)
+        if epochs is not None:
+            epochs = _strict_int(epochs, "epochs", minimum=0, maximum=MAX_EPOCHS)
+            params = {**(params or {}), "epochs": epochs}
+        if lr is not None:
+            lr = _strict_number(lr, "lr")
+            params = {**(params or {}), "lr": lr}
+        _validate_params(params)
+        _validate_limits(params)
+        if holdout is not None:
+            if isinstance(holdout, bool) or not isinstance(holdout, (int, float)):
+                raise RuntimeError_("holdout must be a non-negative number")
+            if not math.isfinite(float(holdout)) or float(holdout) < 0:
+                raise RuntimeError_("holdout must be a non-negative number")
+        if target is not None and str(target).lower() != "all":
+            missing = [
+                name for name in _split_targets(str(target)) if name not in series.frame.columns
+            ]
+            if missing:
+                raise DataError(
+                    f"target column(s) {', '.join(missing)} not in {list(series.frame.columns)}"
+                )
+        check_target = (
+            _split_targets(str(target))[0]
+            if target is not None and str(target).lower() != "all"
+            else series.targets[0]
+        )
+        if check_target in series.frame.columns and not np.all(
+            np.isfinite(series.values(check_target))
+        ):
+            raise DataError(
+                f"target {check_target!r} contains missing or non-finite values; "
+                "choose a fill policy other than 'none'"
+            )
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
@@ -797,12 +887,6 @@ class Runtime:
                 "choose a fill policy other than 'none'"
             )
         horizon = _validate_horizon(horizon, manifest.get("horizon"))
-        if epochs is not None:
-            params = {**(params or {}), "epochs": int(epochs)}
-        if lr is not None:
-            params = {**(params or {}), "lr": float(lr)}
-        _validate_params(params)
-        _validate_limits(params)
 
         catalog_entry = self._lookup(manifest.get("catalog") or manifest.get("engine") or ref)
         is_adapter = catalog_entry is not None and catalog_entry.backend != "builtin"

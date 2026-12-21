@@ -137,6 +137,44 @@ def test_hf_adapter_normalizes_non_finite_and_short_samples():
     assert np.all(forecast.lower95 >= 0.0)
 
 
+def test_hf_adapter_empty_samples_handled_once():
+    from tfa.models.adapters import HFEngine
+
+    calls = {"count": 0}
+
+    class EmptyHF(HFEngine):
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+            self.context_ = y[-4:].copy()
+
+        def _samples(self, horizon):
+            calls["count"] += 1
+            return None
+
+    engine = EmptyHF()
+    engine.fit([1.0, 2.0, 3.0, 4.0])
+    forecast = engine.predict(5)
+    assert calls["count"] == 1
+    assert len(forecast.mean) == 5
+    assert np.all(forecast.mean == 4.0)
+
+    calls["count"] = 0
+
+    class NoContextHF(HFEngine):
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+
+        def _samples(self, horizon):
+            calls["count"] += 1
+            return np.array([])
+
+    no_context = NoContextHF()
+    no_context.fit([1.0, 2.0, 3.0])
+    with pytest.raises(ModelError, match="no samples"):
+        no_context.predict(3)
+    assert calls["count"] == 1
+
+
 def test_mlp_finetune_rejects_nan():
     engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
         np.arange(20, dtype=float)

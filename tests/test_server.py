@@ -553,6 +553,38 @@ def test_server_rejects_bad_live_options_and_non_dict_params(live_server, tmp_pa
         assert exc.value.code == 400
 
 
+def test_server_strict_bool_and_live_option_types(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "live.csv"
+    path.write_text(
+        "timestamp,sales\n" + "".join(f"2026-01-01 {i:02d}:00:00,{100 + i}\n" for i in range(24)),
+        encoding="utf-8",
+    )
+    cases = [
+        ("/api/live", {"model": "naive", "source": str(path), "interval": 0}),
+        ("/api/live", {"model": "naive", "source": str(path), "interval": False}),
+        ("/api/live", {"model": "naive", "source": str(path), "max_updates": 1.5}),
+        ("/api/live", {"model": "naive", "source": str(path), "duration": True}),
+        ("/api/live", {"model": "naive", "source": str(path), "retrain": "false"}),
+        ("/api/create", {"name": "x", "modelfile": "FROM theta\n", "force": "false"}),
+        ("/api/create", {"name": "x", "modelfile": "FROM theta\n", "train": "false"}),
+        ("/api/forecast", {"model": "naive", "values": [1, 2, 3, 4], "save": "false"}),
+        ("/api/forecast", {"model": "naive", "values": [1, 2, 3, 4], "params": []}),
+        ("/api/train", {"model": "naive", "values": [1, 2, 3, 4], "save": "false"}),
+        ("/api/train", {"model": "mlp", "values": list(range(20)), "epochs": True}),
+    ]
+    for endpoint, payload in cases:
+        request = urllib.request.Request(
+            url + endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400, (endpoint, payload, exc.value.code)
+
+
 def test_server_non_loopback_host_validation(live_server):
     server, _store, _url = live_server
     host, port = server.server_address

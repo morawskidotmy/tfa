@@ -373,7 +373,17 @@ class HFEngine(_AdapterEngine):
         horizon = max(1, int(horizon))
         samples = self._samples(horizon)
         if samples is None or np.asarray(samples).size == 0:
-            return super().predict(horizon)
+            context = getattr(self, "context_", None)
+            if context is not None and len(context) and np.isfinite(float(context[-1])):
+                fallback = np.full(horizon, float(context[-1]))
+                return Forecast(
+                    mean=fallback,
+                    lower80=fallback.copy(),
+                    upper80=fallback.copy(),
+                    lower95=fallback.copy(),
+                    upper95=fallback.copy(),
+                )
+            raise ModelError(f"{self.name}: backend returned no samples")
         samples = np.asarray(samples, dtype=float)
         if samples.ndim == 1:
             samples = samples.reshape(1, -1)
@@ -408,11 +418,16 @@ class HFEngine(_AdapterEngine):
 
     def _predict(self, horizon: int) -> np.ndarray:
         samples = self._samples(horizon)
-        if samples is None:
-            return np.full(horizon, float(self.context_[-1]))
+        if samples is None or np.asarray(samples).size == 0:
+            context = getattr(self, "context_", None)
+            if context is not None and len(context) and np.isfinite(float(context[-1])):
+                return np.full(horizon, float(context[-1]))
+            raise ModelError(f"{self.name}: backend returned no samples")
         samples = np.asarray(samples, dtype=float)
         if samples.ndim == 1:
             samples = samples.reshape(1, -1)
+        elif samples.ndim != 2:
+            samples = samples.reshape(samples.shape[0], -1)
         samples = np.where(np.isfinite(samples), samples, 0.0)
         if samples.shape[1] < horizon:
             samples = np.pad(samples, ((0, 0), (0, horizon - samples.shape[1])), mode="edge")
