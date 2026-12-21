@@ -307,6 +307,8 @@ def test_horizon_and_param_limits(runtime: Runtime, csv_path: Path):
         runtime.train("mlp", csv_path, horizon=2, epochs=200000, save=False)
     with pytest.raises(RuntimeError, match="lr"):
         runtime.train("mlp", csv_path, horizon=2, lr=0.0, save=False)
+    with pytest.raises(RuntimeError, match="epochs"):
+        runtime.train("mlp", csv_path, horizon=2, epochs=0, save=False)
     for bad_params in ("x", [1], {"lags": 5000}, {"hidden": "2048"}, {"batch_size": 0}):
         with pytest.raises(RuntimeError):
             runtime.forecast("theta", csv_path, horizon=2, params=bad_params)
@@ -322,6 +324,58 @@ def test_forecast_adapter_save_does_not_persist_state(runtime: Runtime, csv_path
     manifest = runtime.store.read_manifest("chronos-2")
     assert manifest["state_file"] is None
     assert not (runtime.store.path_for("chronos-2") / "weights.npz").exists()
+
+
+def test_concurrent_create_rollback_does_not_delete_success(
+    runtime: Runtime, csv_path: Path, monkeypatch
+):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    real_train = runtime.train
+    calls = 0
+
+    def controlled_train(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            release.wait(timeout=3)
+            raise DataError("first create failed")
+        return real_train(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "train", controlled_train)
+    recipe = f"FROM theta\nTARGET sales\nHORIZON 3\nTRAIN {csv_path}\n"
+    errors: list[Exception] = []
+
+    def first():
+        try:
+            runtime.create("race", recipe, force=True)
+        except DataError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def second():
+        try:
+            runtime.create("race", recipe, force=True)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=first)
+    t1.start()
+    assert started.wait(timeout=2)
+    t2 = threading.Thread(target=second)
+    t2.start()
+    time.sleep(0.1)
+    release.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert not errors
+    assert runtime.store.exists("race")
+    assert runtime.store.read_manifest("race")["state_file"] == "weights.npz"
+    assert runtime.forecast("race", csv_path, horizon=2, evaluate_=False)["values"]
 
 
 def test_validation_runs_before_auto_pull(runtime: Runtime, csv_path: Path):

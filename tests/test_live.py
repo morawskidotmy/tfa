@@ -493,6 +493,7 @@ def test_live_options_reject_bad_values():
         {"lr": 0.0},
         {"lr": 20.0},
         {"epochs": 200000},
+        {"epochs": 0},
         {"epochs": "nan"},
         {"interval": "inf"},
         {"interval": 0},

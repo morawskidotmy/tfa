@@ -95,7 +95,7 @@ class AREngine(BaseEngine):
         p = self.lags_
         out = np.empty(horizon)
         for h in range(horizon):
-            window = np.asarray(history[-p:], float)
+            window = np.asarray(history[-p:][::-1], float)
             z = (window - self.x_mean_) / self.x_std_
             value = self.y_mean_ + self.y_std_ * float(np.dot(self.coef_, z))
             out[h] = value

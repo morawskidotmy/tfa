@@ -200,7 +200,7 @@ def _validate_limits(params: dict[str, Any] | None) -> None:
             maximum=MAX_CHANGEPOINTS,
         )
     if params.get("epochs") is not None:
-        _strict_int(params["epochs"], "params.epochs", minimum=0, maximum=MAX_EPOCHS)
+        _strict_int(params["epochs"], "params.epochs", minimum=1, maximum=MAX_EPOCHS)
     if params.get("lr") is not None:
         lr = _strict_number(params["lr"], "params.lr")
         if lr <= 0 or lr > 10:
@@ -268,6 +268,16 @@ class Runtime:
         self.store = store if store is not None else ModelStore()
         self.sessions: dict[str, Session] = {}
         self._session_lock = threading.RLock()
+        self._name_locks: dict[str, threading.RLock] = {}
+        self._name_locks_guard = threading.Lock()
+
+    def _name_lock(self, name: str) -> threading.RLock:
+        with self._name_locks_guard:
+            lock = self._name_locks.get(name)
+            if lock is None:
+                lock = threading.RLock()
+                self._name_locks[name] = lock
+            return lock
 
     # ------------------------------------------------------------------
     # Model resolution
@@ -430,6 +440,32 @@ class Runtime:
         _validate_params(merged)
         _validate_limits(merged)
         name = normalize_ref(name)
+        with self._name_lock(name):
+            return self._create_locked(
+                name,
+                entry,
+                merged,
+                recipe,
+                data=data,
+                target=target,
+                horizon=horizon,
+                force=force,
+                train=train,
+            )
+
+    def _create_locked(
+        self,
+        name: str,
+        entry: catalog.CatalogModel,
+        merged: dict[str, Any],
+        recipe: Modelfile,
+        *,
+        data: Any,
+        target: str | None,
+        horizon: int | None,
+        force: bool,
+        train: bool,
+    ) -> Json:
         model_path = self.store.path_for(name)
         backup_dir: Path | None = None
         backup_path: Path | None = None
@@ -530,7 +566,8 @@ class Runtime:
         resolved = self.store.find(ref)
         if resolved is None:
             raise ModelNotFound(f"model {ref!r} not found")
-        self.store.delete(resolved)
+        with self._name_lock(resolved):
+            self.store.delete(resolved)
         return resolved
 
     def copy(self, source: str, destination: str) -> str:
@@ -840,7 +877,7 @@ class Runtime:
         if horizon is not None:
             horizon = _validate_horizon(horizon)
         if epochs is not None:
-            epochs = _strict_int(epochs, "epochs", minimum=0, maximum=MAX_EPOCHS)
+            epochs = _strict_int(epochs, "epochs", minimum=1, maximum=MAX_EPOCHS)
             params = {**(params or {}), "epochs": epochs}
         if lr is not None:
             lr = _strict_number(lr, "lr")

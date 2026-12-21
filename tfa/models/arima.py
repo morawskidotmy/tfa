@@ -181,9 +181,18 @@ class ARIMAEngine(BaseEngine):
 
     # -- estimation --------------------------------------------------------
     def _orders(self, y: np.ndarray) -> tuple[int, int, int]:
-        p = int(self.params.get("p", -1))
-        d = int(self.params.get("d", -1))
-        q = int(self.params.get("q", -1))
+        def order(name: str) -> int:
+            value = self.params.get(name, -1)
+            if value is None:
+                return -1
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return -1
+
+        p = order("p")
+        d = order("d")
+        q = order("q")
         n = y.size
         auto = p < 0 or d < 0 or q < 0
         if d < 0:
@@ -309,7 +318,8 @@ class SARIMAEngine(ARIMAEngine):
         if m > 1 and y.size < 2 * m:
             m = 1
         self.seasonality_ = int(m)
-        D = int(self.params.get("seasonal_d", 1) or 0)
+        raw_seasonal_d = self.params.get("seasonal_d", 1)
+        D = 1 if raw_seasonal_d is None else int(raw_seasonal_d)
         if m > 1 and not D:
             raise ModelError("sarima: seasonal_d must be at least 1 when seasonality > 1")
         if m > 1 and D:

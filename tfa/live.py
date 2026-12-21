@@ -113,7 +113,7 @@ class LiveOptions:
         if self.horizon is not None:
             self.horizon = _validate_horizon(self.horizon)
         if self.epochs is not None:
-            self.epochs = _live_int(self.epochs, "epochs", minimum=0)
+            self.epochs = _live_int(self.epochs, "epochs", minimum=1)
             if self.epochs > MAX_EPOCHS:
                 raise ValueError(f"epochs must be <= {MAX_EPOCHS}")
         if self.lr is not None:

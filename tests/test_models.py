@@ -175,6 +175,44 @@ def test_hf_adapter_empty_samples_handled_once():
     assert calls["count"] == 1
 
 
+def test_ar_and_mlp_use_reversed_history_window():
+    y = np.array([1.0, 2.0, 4.0, 7.0, 11.0, 13.0, 18.0, 24.0, 29.0, 37.0])
+    ar = build_engine("ar", {"lags": 2, "alpha": 0.1}).fit(y)
+    window = np.array([y[-1], y[-2]])
+    z = (window - ar.x_mean_) / ar.x_std_
+    expected = ar.y_mean_ + ar.y_std_ * float(np.dot(ar.coef_, z))
+    assert ar.predict(1).mean[0] == pytest.approx(expected)
+    reversed_z = (window[::-1] - ar.x_mean_) / ar.x_std_
+    wrong = ar.y_mean_ + ar.y_std_ * float(np.dot(ar.coef_, reversed_z))
+    assert abs(wrong - expected) > 1e-6
+
+    mlp = build_engine("mlp", {"lags": 2, "hidden": "4", "epochs": 8, "seed": 3}).fit(y)
+    ws, bs = mlp._unpack()
+    window = np.array([y[-1], y[-2]])
+    z = (window - mlp.x_mean_) / mlp.x_std_
+    pred, _, _ = mlp._forward(z.reshape(1, -1), ws, bs)
+    expected_mlp = float(pred[0]) * mlp.y_std_ + mlp.y_mean_
+    assert mlp._predict(1)[0] == pytest.approx(expected_mlp)
+    assert mlp.predict(1).mean[0] == pytest.approx(max(expected_mlp, 0.0))
+
+
+def test_arima_accepts_null_order_params(seasonal_y: np.ndarray):
+    engine = build_engine("arima", {"p": None, "d": None, "q": None}).fit(seasonal_y)
+    assert np.all(np.isfinite(engine.predict(4).mean))
+    sarima = build_engine(
+        "sarima",
+        {"p": 1, "d": 0, "q": 0, "seasonality": 12, "seasonal_d": None},
+    ).fit(seasonal_y)
+    assert np.all(np.isfinite(sarima.predict(4).mean))
+
+
+def test_mlp_epochs_zero_does_not_expand_to_default():
+    engine = build_engine("mlp", {"lags": 4, "hidden": "4", "epochs": 0, "seed": 1}).fit(
+        np.arange(20, dtype=float)
+    )
+    assert engine.epochs_done_ == 1
+
+
 def test_mlp_finetune_rejects_nan():
     engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
         np.arange(20, dtype=float)

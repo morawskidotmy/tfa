@@ -343,6 +343,43 @@ def test_frequency_inference():
         normalize_freq("definitely-not-a-freq")
 
 
+def test_future_index_preserves_weekly_and_monthly_phase():
+    mondays = pd.date_range("2024-01-01", periods=6, freq="7D")
+    weekly = load_data(pd.DataFrame({"date": mondays, "sales": np.arange(6.0)}))
+    assert weekly.freq == "7D"
+    future = weekly.future_index(3)
+    assert all(stamp.weekday() == 0 for stamp in future)
+    assert list(future) == list(mondays[-1] + pd.to_timedelta([7, 14, 21], unit="D"))
+
+    fifteenths = [pd.Timestamp("2024-01-15") + pd.DateOffset(months=i) for i in range(6)]
+    monthly = load_data(pd.DataFrame({"date": fifteenths, "sales": np.arange(6.0)}))
+    future = monthly.future_index(3)
+    assert [stamp.day for stamp in future] == [15, 15, 15]
+    assert list(future) == [
+        pd.Timestamp("2024-07-15"),
+        pd.Timestamp("2024-08-15"),
+        pd.Timestamp("2024-09-15"),
+    ]
+
+
+def test_resample_respects_fill_policy(tmp_path: Path):
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=3, freq="D"),
+            "sales": [1.0, 2.0, 3.0],
+        }
+    )
+    path = tmp_path / "resample.csv"
+    frame.to_csv(path, index=False)
+    untouched = load_data(path, freq="6h", resample=True, fill="none")
+    assert untouched.frame.isna().any().any()
+    filled = load_data(path, freq="6h", resample=True, fill="interpolate")
+    assert not filled.frame.isna().any().any()
+    dropped = load_data(path, freq="6h", resample=True, fill="drop")
+    assert not dropped.frame.isna().any().any()
+    assert dropped.n < untouched.n
+
+
 def test_future_index_datetime_and_resample(tmp_path: Path):
     frame = pd.DataFrame(
         {

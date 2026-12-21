@@ -170,8 +170,12 @@ class MLPEngine(BaseEngine):
             self.y_std_ = float(target.std()) or 1.0
         Xs = (X - self.x_mean_) / self.x_std_
         ys = (target - self.y_mean_) / self.y_std_
-        epochs = int(epochs if epochs is not None else self.params.get("epochs") or 150)
-        lr = float(lr if lr is not None else self.params.get("lr") or 0.01)
+        if epochs is None:
+            configured = self.params.get("epochs")
+            epochs = 150 if configured is None else configured
+        epochs = max(1, int(epochs))
+        lr_value = lr if lr is not None else self.params.get("lr")
+        lr = float(0.01 if lr_value is None else lr_value)
         self.lr_ = lr
         self.epochs_done_ = int(epochs)
         self._train(Xs, ys, epochs, lr)
@@ -201,7 +205,7 @@ class MLPEngine(BaseEngine):
         p = self.lags_
         out = np.empty(horizon)
         for h in range(horizon):
-            window = np.asarray(history[-p:], float)
+            window = np.asarray(history[-p:][::-1], float)
             z = (window - self.x_mean_) / self.x_std_
             pred, _, _ = self._forward(z.reshape(1, -1), ws, bs)
             value = float(pred[0]) * self.y_std_ + self.y_mean_

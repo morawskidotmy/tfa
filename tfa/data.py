@@ -115,14 +115,33 @@ class SeriesData:
             return pd.RangeIndex(horizon)
         last = self.frame.index[-1]
         if isinstance(self.frame.index, pd.DatetimeIndex) and self.freq:
+            aligned = True
             try:
                 offset = pd.tseries.frequencies.to_offset(self.freq)
-                index = pd.date_range(start=last, periods=horizon + 1, freq=offset)
-                index = index[index > last][:horizon]
-                if len(index) == horizon:
-                    return index
+                if self.freq.startswith(("MS", "ME", "BME", "QS", "QE", "BQE", "YS", "YE", "BYE")):
+                    aligned = offset.rollforward(last) == last
             except (ValueError, TypeError):
-                pass
+                offset = None
+            if offset is not None and aligned:
+                try:
+                    index = pd.date_range(start=last, periods=horizon + 1, freq=offset)
+                    index = index[index > last][:horizon]
+                    if len(index) == horizon:
+                        return index
+                except (ValueError, TypeError):
+                    pass
+            if self.freq.startswith(("MS", "ME", "BME")):
+                return pd.DatetimeIndex(
+                    [last + pd.DateOffset(months=i) for i in range(1, horizon + 1)]
+                )
+            if self.freq.startswith(("QS", "QE", "BQE")):
+                return pd.DatetimeIndex(
+                    [last + pd.DateOffset(months=3 * i) for i in range(1, horizon + 1)]
+                )
+            if self.freq.startswith(("YS", "YE", "BYE")):
+                return pd.DatetimeIndex(
+                    [last + pd.DateOffset(years=i) for i in range(1, horizon + 1)]
+                )
             try:
                 offset = pd.tseries.frequencies.to_offset(self.freq)
                 index = pd.DatetimeIndex([last + offset * (i + 1) for i in range(horizon)])
@@ -223,6 +242,9 @@ def infer_freq(index: pd.Index) -> str | None:
     if median <= 0:
         return None
     freq = _freq_from_delta(median)
+    if freq.endswith("W"):
+        # Keep the observed weekday instead of snapping to pandas' W-SUN anchor.
+        freq = f"{max(1, round(median / 86400))}D"
     # Snap month/quarter/year boundaries to the observed phase.
     if freq in {"MS", "ME"}:
         median_day = float(np.median(index.day))
@@ -703,11 +725,25 @@ def _normalize(
 
     if resample and isinstance(values.index, pd.DatetimeIndex) and normalized:
         try:
-            values = (
-                values.resample(normalized)
-                .mean()
-                .interpolate(method="time", limit_direction="forward")
-            )
+            resampled = values.resample(normalized).mean()
+            if fill == "drop":
+                resampled = resampled.dropna()
+            elif fill == "zero":
+                resampled = resampled.fillna(0.0)
+            elif fill == "ffill":
+                resampled = resampled.ffill()
+            elif fill == "none":
+                if resampled.isna().any().any():
+                    warnings.append("resampled series keeps missing values (fill='none')")
+            else:
+                resampled = resampled.interpolate(method="time", limit_direction="forward")
+            if fill in {"ffill", "interpolate"}:
+                empty_rows = resampled.isna().any(axis=1)
+                if empty_rows.any():
+                    dropped = int(empty_rows.sum())
+                    resampled = resampled.loc[~empty_rows]
+                    warnings.append(f"dropped {dropped} resampled row(s) with missing values")
+            values = resampled
             warnings.append(f"resampled to {normalized}")
         except (ValueError, TypeError) as exc:
             warnings.append(f"resample failed: {exc}")
