@@ -208,6 +208,77 @@ def test_manifest_fill_and_time_column_defaults(tmp_path: Path, capsys):
     assert payload["values"] == [4.375, 4.375]
 
 
+def test_manifest_saved_target_and_live_market_flags(tmp_path: Path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+
+    from tfa import markets
+
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "train",
+                "theta",
+                "-d",
+                str(path),
+                "--target",
+                "orders",
+                "--horizon",
+                "3",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert main(["run", "theta", "--json"]) == 0
+    forecast = _json(capsys)
+    assert forecast["target"] == "orders"
+    assert len(forecast["values"]) == 3
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+    calls: list[dict] = []
+
+    def fake_fetch(source, **kwargs):
+        calls.append(dict(kwargs))
+        frame = pd.DataFrame({"price": np.linspace(0.2, 0.4, 12)}, index=index)
+        meta = {"provider": "kalshi", "title": "Test", "series": kwargs.get("series", "price")}
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    url = "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+    code = main(
+        [
+            "live",
+            "naive",
+            "-d",
+            url,
+            "--market-series",
+            "price",
+            "--market-candidates",
+            "4",
+            "--interval",
+            "0.05",
+            "--duration",
+            "0.1",
+            "--no-retrain",
+            "--no-save",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert calls and calls[0]["candidates"] == 4
+    assert calls[0]["series"] == "price"
+
+
 def test_manifest_market_options_and_cli_override(monkeypatch, capsys):
     from types import SimpleNamespace
 

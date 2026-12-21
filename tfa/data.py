@@ -305,7 +305,7 @@ def _numeric(series: pd.Series) -> pd.Series:
 def _pick_target(frame: pd.DataFrame, explicit: str | None) -> list[str]:
     if explicit:
         raw = [piece.strip() for piece in str(explicit).split(",") if piece.strip()]
-        if raw == ["all"]:
+        if len(raw) == 1 and raw[0].lower() == "all":
             numeric = [str(c) for c in frame.columns if _numeric(frame[c]).notna().mean() >= 0.5]
             if not numeric:
                 raise DataError("no numeric columns available as targets")

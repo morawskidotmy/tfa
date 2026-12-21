@@ -719,38 +719,56 @@ class LiveRunner:
             engine, manifest = self.runtime.store.load_engine(self._ref)
             self._manifest = manifest
             self._is_adapter = manifest.get("backend", "builtin") != "builtin"
-            explicit_target = bool(self.options.target)
             market_meta = (series.meta or {}).get("market", {})
-            if explicit_target:
-                self._target = str(self.options.target)
-            elif market_meta.get("multi_series"):
+
+            def match_column(name: str) -> str | None:
+                if name in series.frame.columns:
+                    return name
+                matches = [col for col in series.frame.columns if str(col).lower() == name.lower()]
+                return matches[0] if matches else None
+
+            def leader() -> str:
                 current = {
                     target: float(series.frame[target].dropna().iloc[-1])
                     for target in series.targets
                     if series.frame[target].notna().any()
                 }
-                self._target = max(current, key=current.get) if current else series.targets[0]
-            else:
-                self._target = str(manifest.get("target") or series.targets[0])
-            if "," in str(self._target):
-                self._target = str(self._target).split(",")[0].strip()
-            if self._target not in series.frame.columns:
-                if (
-                    explicit_target
-                    and market_meta.get("multi_series")
-                    and self._target in {"price", "volume", "open_interest"}
-                ):
+                return max(current, key=current.get) if current else series.targets[0]
+
+            explicit_raw = self.options.target
+            explicit_all = explicit_raw is not None and str(explicit_raw).lower() == "all"
+            explicit_target = bool(explicit_raw) and not explicit_all
+            requested = ""
+            if explicit_target:
+                requested = str(explicit_raw)
+                if "," in requested:
+                    requested = requested.split(",")[0].strip()
+                matched = match_column(requested)
+                if matched is not None:
+                    self._target = matched
+                elif market_meta.get("multi_series") and requested.lower() in {
+                    "price",
+                    "volume",
+                    "open_interest",
+                }:
                     explicit_target = False
-                    current = {
-                        target: float(series.frame[target].dropna().iloc[-1])
-                        for target in series.targets
-                        if series.frame[target].notna().any()
-                    }
-                    self._target = max(current, key=current.get) if current else series.targets[0]
-                elif explicit_target:
-                    raise DataError(f"target {self._target!r} not in {list(series.frame.columns)}")
+                    requested = ""
                 else:
-                    self._target = series.targets[0]
+                    raise DataError(f"target {requested!r} not in {list(series.frame.columns)}")
+            if not explicit_target:
+                market_series = str(self.options.market_series or "").strip().lower()
+                if market_series and market_meta:
+                    matched = match_column(market_series)
+                    self._target = matched or series.targets[0]
+                elif market_meta.get("multi_series"):
+                    self._target = leader()
+                else:
+                    manifest_target = manifest.get("target")
+                    matched = None
+                    if manifest_target:
+                        first = str(manifest_target).split(",")[0].strip()
+                        matched = match_column(first)
+                    self._target = matched or series.targets[0]
             self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
             if self._is_adapter:
                 engine.params["horizon"] = max(

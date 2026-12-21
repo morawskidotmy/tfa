@@ -476,6 +476,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         if options and isinstance(source, str) and "://" in source:
             source = {"source": source, **options}
         defaults = {
+            "target": data.get("target") or manifest.get("target"),
             "fill": data.get("fill") or manifest.get("fill"),
             "freq": data.get("freq") or manifest.get("freq"),
             "time_column": data.get("time_column") or manifest.get("time_column"),
@@ -527,17 +528,18 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if data is None:
             data, defaults = self._manifest_source(model, body)
+        target = body.get("target") if body.get("target") is not None else defaults.get("target")
         with self.runtime.session(
             model,
             "forecast",
             source=_compact(data),
-            target=body.get("target"),
+            target=target,
             horizon=body.get("horizon"),
         ) as session:
             result = self.runtime.forecast(
                 model,
                 data,
-                target=body.get("target"),
+                target=target,
                 horizon=body.get("horizon"),
                 params=_params_field(body),
                 fit=_bool_field(body, "fit", True),
@@ -564,9 +566,10 @@ class TFAHandler(BaseHTTPRequestHandler):
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
             data, defaults = self._manifest_source(model, body)
+        target = body.get("target") if body.get("target") is not None else defaults.get("target")
         return self.runtime.inspect_data(
             data,
-            target=body.get("target"),
+            target=target,
             freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
             time_column=body.get("time_column")
             if body.get("time_column") is not None
@@ -582,17 +585,18 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if data is None:
             data, defaults = self._manifest_source(model, body)
+        target = body.get("target") if body.get("target") is not None else defaults.get("target")
         with self.runtime.session(
             model,
             "train",
             source=_compact(data),
-            target=body.get("target"),
+            target=target,
             horizon=body.get("horizon"),
         ) as session:
             result = self.runtime.train(
                 model,
                 data,
-                target=body.get("target"),
+                target=target,
                 horizon=body.get("horizon"),
                 params=_params_field(body),
                 holdout=body.get("holdout"),
@@ -627,7 +631,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         options = LiveOptions(
             model=model,
             source=source,
-            target=body.get("target"),
+            target=option("target", defaults.get("target")),
             horizon=body.get("horizon"),
             interval=option("interval", 2.0),
             retrain=_bool_field(body, "retrain", True),

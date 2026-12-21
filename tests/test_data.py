@@ -239,6 +239,18 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_target_all_is_case_insensitive():
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=8, freq="D"),
+            "sales": np.arange(8.0),
+            "orders": np.arange(8.0) * 2,
+        }
+    )
+    series = load_data(frame, target="ALL")
+    assert series.targets == ["sales", "orders"]
+
+
 def test_datetime_index_time_column_and_values_custom_name():
     index = pd.DatetimeIndex(pd.date_range("2024-01-01", periods=4, freq="D"), name="timestamp")
     frame = pd.DataFrame({"price": [0.2, 0.3, 0.4, 0.5]}, index=index)

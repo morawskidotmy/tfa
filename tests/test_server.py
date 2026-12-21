@@ -755,6 +755,22 @@ def test_saved_market_model_reload_and_options(live_server, monkeypatch):
     assert "2026-01-05" in str(info["forecast"][0]["timestamp"])
 
 
+def test_data_less_forecast_uses_saved_target(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    client.train("theta", str(path), target="orders", horizon=3, save=True)
+    result = client.forecast("theta", horizon=3, evaluate=False)
+    assert result["target"] == "orders"
+    info = client.inspect(model="theta")
+    assert info["targets"] == ["orders"]
+
+
 def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):
     _server, _store, url = live_server
     client = Client(url)

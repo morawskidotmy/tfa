@@ -259,6 +259,7 @@ def _source_from_manifest(
             f"model {manifest.get('name')} has no saved data source; pass --data <file>"
         )
     defaults = {
+        "target": data.get("target") or manifest.get("target"),
         "fill": data.get("fill") or manifest.get("fill"),
         "freq": data.get("freq") or manifest.get("freq"),
         "time_column": data.get("time_column") or manifest.get("time_column"),
@@ -287,7 +288,7 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
             data, defaults, persisted = _source_from_manifest(runtime, args.model)
         data = _wrap_market(data, args, persisted)
     options = {
-        "target": args.target,
+        "target": args.target if client is not None else (args.target or defaults.get("target")),
         "horizon": args.horizon,
         "params": params or None,
         "fit": not args.no_fit,
@@ -327,7 +328,7 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
             data, defaults, persisted = _source_from_manifest(runtime, args.model)
         data = _wrap_market(data, args, persisted)
     options = {
-        "target": args.target,
+        "target": args.target if client is not None else (args.target or defaults.get("target")),
         "horizon": args.horizon,
         "params": params or None,
         "holdout": args.holdout,
@@ -702,14 +703,13 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
     defaults: dict[str, Any] = {}
     if wrapped is not None:
         source = wrapped
-        persisted = None
     else:
         source, defaults, persisted = _source_from_manifest(runtime, args.model)
-    source = _wrap_market(source, args, persisted)
+        source = _wrap_market(source, args, persisted)
     options = LiveOptions(
         model=args.model,
         source=source,
-        target=args.target,
+        target=args.target or defaults.get("target"),
         horizon=args.horizon,
         interval=args.interval,
         retrain=not args.no_retrain,

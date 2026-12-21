@@ -213,6 +213,26 @@ def test_mlp_epochs_zero_does_not_expand_to_default():
     assert engine.epochs_done_ == 1
 
 
+def test_clone_does_not_share_mutable_weights():
+    y = np.sin(np.arange(40, dtype=float) / 3) + np.arange(40) * 0.05
+    mlp = build_engine("mlp", {"lags": 4, "hidden": "6", "epochs": 10, "seed": 2}).fit(y)
+    original_weights = mlp.weights_.copy()
+    original_forecast = mlp.predict(3).mean.copy()
+    clone = mlp.clone()
+    clone.finetune(y + 10.0, epochs=5)
+    np.testing.assert_array_equal(mlp.weights_, original_weights)
+    np.testing.assert_allclose(mlp.predict(3).mean, original_forecast)
+
+    ensemble = build_engine("ensemble", {"candidates": "theta,naive", "seasonality": 12}).fit(
+        y[:72]
+    )
+    ensemble_clone = ensemble.clone()
+    ensemble_clone.engines_[0].params["mutated"] = True
+    assert "mutated" not in ensemble.engines_[0].params
+    ensemble_clone.fitted_[0] = 9999.0
+    assert ensemble.fitted_[0] != 9999.0
+
+
 def test_mlp_finetune_rejects_nan():
     engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
         np.arange(20, dtype=float)

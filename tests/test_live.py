@@ -709,6 +709,107 @@ def test_live_trainer_sequence_dedupes_debounced_requests(runtime, monkeypatch):
         runner._stop_trainer()
 
 
+def test_live_target_case_insensitive_and_all(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 30)
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="SALES",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert next(e for e in events if e.get("reason") == "initial")["target"] == "sales"
+
+    events.clear()
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="all",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert next(e for e in events if e.get("reason") == "initial")["target"] == "sales"
+
+
+def test_live_market_target_price_and_series_override(runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+            }
+        },
+    )
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        target="PRICE",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert next(e for e in events if e.get("reason") == "initial")["target"] == "Jon Ossoff"
+
+    single_frame = pd.DataFrame(
+        {
+            "price": np.linspace(0.4, 0.5, 12),
+            "volume": np.linspace(1000, 2200, 12),
+        },
+        index=index,
+    )
+    single = SeriesData(
+        frame=single_frame,
+        targets=["price", "volume"],
+        freq="D",
+        source="kalshi-market",
+        meta={"market": {"provider": "kalshi", "series_kind": "price"}},
+    )
+    runtime.store.create("naive", "naive", target="price", force=True)
+    events.clear()
+    options = LiveOptions(
+        model="naive",
+        source=single,
+        market_series="volume",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(e for e in events if e.get("reason") == "initial")
+    assert initial["target"] == "volume"
+    assert initial["values"] == pytest.approx([2200.0, 2200.0])
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

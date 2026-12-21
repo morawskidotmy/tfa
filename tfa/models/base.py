@@ -169,10 +169,14 @@ class BaseEngine(ABC):
                 continue
             if key == "_fitted":
                 state["fitted"] = bool(value)
-            elif isinstance(value, (np.ndarray, str, int, float, bool, type(None))):
+            elif isinstance(value, np.ndarray):
+                state[key] = value.copy()
+            elif isinstance(value, (str, int, float, bool, type(None))):
                 state[key] = value
             elif isinstance(value, (list, tuple)):
-                state[key] = list(value)
+                state[key] = [
+                    item.copy() if isinstance(item, np.ndarray) else item for item in value
+                ]
             else:
                 state[key] = str(value)
         return state
@@ -181,11 +185,13 @@ class BaseEngine(ABC):
         for key, value in state.items():
             if key == "fitted":
                 self._fitted = bool(value)
+            elif isinstance(value, np.ndarray):
+                setattr(self, key, value.copy())
             else:
                 setattr(self, key, value)
         for key in ("resid_", "fitted_"):
             if key in state:
-                setattr(self, key, np.asarray(state[key], dtype=float))
+                setattr(self, key, np.asarray(state[key], dtype=float).copy())
         return self
 
     def clone(self) -> BaseEngine:
