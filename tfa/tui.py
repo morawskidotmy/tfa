@@ -544,6 +544,9 @@ class TFAApp(App):
             retrain=True,
             save=True,
         )
+        if self.live_runner is not None:
+            self.live_runner.stop()
+            self.live_runner = None
         runner = LiveRunner(self.runtime, options)
         self.live_runner = runner
         self._set_active(model, "live", 0)

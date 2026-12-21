@@ -487,6 +487,24 @@ def test_live_tracker_ignores_non_finite_values():
     assert event["new_rows"] == 1
 
 
+def test_live_options_reject_bad_values():
+    for kwargs in (
+        {"lr": "nan"},
+        {"lr": 0.0},
+        {"lr": 20.0},
+        {"epochs": 200000},
+        {"epochs": "nan"},
+        {"interval": "inf"},
+        {"interval": 0},
+        {"duration": "nan"},
+        {"retrain_interval": -1},
+        {"max_updates": -1},
+        {"horizon": 0},
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            LiveOptions(model="naive", source="x.csv", **kwargs)
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

@@ -306,6 +306,9 @@ def test_horizon_and_param_limits(runtime: Runtime, csv_path: Path):
         runtime.train("mlp", csv_path, horizon=2, epochs=200000, save=False)
     with pytest.raises(RuntimeError, match="lr"):
         runtime.train("mlp", csv_path, horizon=2, lr=0.0, save=False)
+    for bad_params in ("x", [1], {"lags": 5000}, {"hidden": "2048"}, {"batch_size": 0}):
+        with pytest.raises(RuntimeError):
+            runtime.forecast("theta", csv_path, horizon=2, params=bad_params)
 
 
 def test_forecast_rejects_non_finite_params(runtime: Runtime, csv_path: Path):

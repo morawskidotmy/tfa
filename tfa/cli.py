@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import math
 import sys
 from dataclasses import asdict
@@ -675,6 +676,19 @@ def cmd_serve(args) -> int:
         server = make_server(args.host, args.port, verbose=args.verbose)
     except OSError as exc:
         raise StoreError(f"could not bind {args.host}:{args.port}: {exc}") from exc
+    loopback = args.host == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(args.host).is_loopback
+        except ValueError:
+            loopback = False
+    if not loopback:
+        console.print(
+            Text(
+                f"warning: {args.host} exposes an unauthenticated API beyond this machine",
+                style="yellow",
+            )
+        )
     console.print(
         Text("tfa server listening on ", style="dim")
         + Text(f"http://{args.host}:{args.port}", style="bold cyan")

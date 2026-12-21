@@ -131,6 +131,35 @@ async def test_tui_live_finished_does_not_clear_new_runner(tmp_path: Path, monke
         assert app.live_runner is None
 
 
+@pytest.mark.asyncio
+async def test_tui_start_live_stops_existing_runner(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TFA_HOME", str(tmp_path / "home"))
+    app = TFAApp(default_source="", default_model="auto")
+    stopped: list[bool] = []
+
+    class FakeRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            stopped.append(True)
+
+        def run(self, callback):
+            return None
+
+    monkeypatch.setattr("tfa.tui.LiveRunner", FakeRunner)
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        app.query_one("#live-source", Input).value = str(ROOT / "examples" / "airline.csv")
+        app.query_one("#horizon", Input).value = "3"
+        old = FakeRunner()
+        app.live_runner = old
+        app._start_live()
+        await pilot.pause(0.2)
+        assert stopped
+        assert app.live_runner is None
+
+
 def _live_event() -> dict:
     history = {
         "timestamps": [

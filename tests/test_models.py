@@ -109,6 +109,34 @@ def test_engine_predict_raises_on_non_finite_forecast():
         Bad().fit([1.0, 2.0, 3.0]).predict(2)
 
 
+def test_hf_adapter_normalizes_non_finite_and_short_samples():
+    from tfa.models.adapters import HFEngine
+    from tfa.models.base import Forecast
+
+    class FakeHF(HFEngine):
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+
+        def _samples(self, horizon):
+            return np.array([[1.0, np.nan, np.inf, -2.0]])
+
+    engine = FakeHF()
+    engine.fit([1.0, 2.0, 3.0, 4.0])
+    forecast = engine.predict(6)
+    assert isinstance(forecast, Forecast)
+    assert len(forecast.mean) == 6
+    for array in (
+        forecast.mean,
+        forecast.lower80,
+        forecast.upper80,
+        forecast.lower95,
+        forecast.upper95,
+    ):
+        assert np.all(np.isfinite(array))
+    assert np.all(forecast.mean >= 0.0)
+    assert np.all(forecast.lower95 >= 0.0)
+
+
 def test_mlp_finetune_rejects_nan():
     engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
         np.arange(20, dtype=float)

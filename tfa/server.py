@@ -79,6 +79,14 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(_host_name(host))
+        return True
+    except ValueError:
+        return False
+
+
 def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"invalid JSON constant: {value}")
 
@@ -165,9 +173,21 @@ class TFAHandler(BaseHTTPRequestHandler):
             self._error("missing Host header", 403)
             return False
         bind_host = getattr(self.server, "bind_host", "")
-        if bind_host and _is_loopback(bind_host) and not _is_loopback(host):
-            self._error("invalid Host header", 403)
-            return False
+        if bind_host:
+            if _is_loopback(bind_host):
+                if not _is_loopback(host):
+                    self._error("invalid Host header", 403)
+                    return False
+            else:
+                host_name = _host_name(host)
+                bind_name = _host_name(bind_host)
+                if not (
+                    _is_loopback(host)
+                    or _is_ip_literal(host_name)
+                    or (bind_name and host_name == bind_name)
+                ):
+                    self._error("invalid Host header", 403)
+                    return False
         origin = self.headers.get("Origin")
         if origin:
             try:

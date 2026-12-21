@@ -244,7 +244,9 @@ def _parse_times(series: pd.Series) -> pd.Series | None:
             return None
         median = float(finite.abs().median())
         try:
-            if median > 1e14:
+            if median > 1e16:
+                parsed = pd.to_datetime(values, unit="ns", errors="coerce")
+            elif median > 1e14:
                 parsed = pd.to_datetime(values, unit="us", errors="coerce")
             elif median > 1e11:
                 parsed = pd.to_datetime(values, unit="ms", errors="coerce")

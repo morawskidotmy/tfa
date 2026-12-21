@@ -274,6 +274,12 @@ def test_mixed_timezone_and_fractional_epoch_timestamps(tmp_path: Path):
     assert isinstance(fractional.index, pd.DatetimeIndex)
     assert fractional.n == 4
 
+    ns_stamps = [1700000000000000000 + i * 3600000000000 for i in range(4)]
+    nanoseconds = load_data(values=[1.0, 2.0, 3.0, 4.0], timestamps=ns_stamps)
+    assert nanoseconds.index[0].year == 2023
+    assert nanoseconds.index[0].month == 11
+    assert nanoseconds.freq == "h"
+
 
 def test_timestamp_collision_is_clean_error():
     with pytest.raises(DataError, match="collides"):

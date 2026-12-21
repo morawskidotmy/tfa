@@ -499,6 +499,93 @@ def test_remote_forecast_no_eval_and_json_safety(live_server, csv_path: Path, ca
     assert strict["missing"] >= 1
 
 
+def test_server_rejects_bad_live_options_and_non_dict_params(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "live.csv"
+    path.write_text(
+        "timestamp,sales\n" + "".join(f"2026-01-01 {i:02d}:00:00,{100 + i}\n" for i in range(24)),
+        encoding="utf-8",
+    )
+    for payload in (
+        {"model": "mlp", "source": str(path), "lr": "nan"},
+        {"model": "mlp", "source": str(path), "epochs": 1e9},
+        {"model": "naive", "source": str(path), "interval": "inf"},
+        {"model": "naive", "source": str(path), "max_updates": -1},
+    ):
+        request = urllib.request.Request(
+            url + "/api/live",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+    for params in ("x", [1]):
+        request = urllib.request.Request(
+            url + "/api/forecast",
+            data=json.dumps({"model": "naive", "values": [1, 2, 3, 4], "params": params}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+    for params in (
+        {"lags": 5000},
+        {"hidden": "9999"},
+        {"batch_size": 10_000_000},
+        {"fourier": 500},
+        {"seasonality": 999999},
+    ):
+        request = urllib.request.Request(
+            url + "/api/forecast",
+            data=json.dumps({"model": "mlp", "values": list(range(30)), "params": params}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+
+
+def test_server_non_loopback_host_validation(live_server):
+    server, _store, _url = live_server
+    host, port = server.server_address
+    assert host == "127.0.0.1"
+    store = ModelStore(server.runtime.store.root / "other")
+    exposed = make_server("0.0.0.0", 0, store=store)
+    thread = threading.Thread(target=exposed.serve_forever, daemon=True)
+    thread.start()
+    exposed_port = exposed.server_address[1]
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", exposed_port, timeout=5)
+        connection.request(
+            "GET",
+            "/api/version",
+            headers={
+                "Host": f"evil.example:{exposed_port}",
+                "Origin": f"http://evil.example:{exposed_port}",
+            },
+        )
+        response = connection.getresponse()
+        assert response.status == 403
+        connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", exposed_port, timeout=5)
+        connection.request("GET", "/api/version", headers={"Host": f"127.0.0.1:{exposed_port}"})
+        response = connection.getresponse()
+        assert response.status == 200
+        connection.close()
+    finally:
+        exposed.shutdown()
+        exposed.server_close()
+        thread.join(timeout=5)
+
+
 def test_server_validation_and_session_error_status(live_server, csv_path: Path):
     _server, _store, url = live_server
     client = Client(url)

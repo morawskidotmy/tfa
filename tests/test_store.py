@@ -228,6 +228,40 @@ def test_load_engine_with_params_keeps_stored_state(store: ModelStore, seasonal_
     np.testing.assert_allclose(loaded.predict(5).mean, engine.predict(5).mean, rtol=1e-8)
 
 
+def test_concurrent_save_and_load_are_consistent(store: ModelStore, seasonal_y: np.ndarray):
+    import threading
+
+    first = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    second = build_engine("theta", {"seasonality": 12}).fit(seasonal_y + 50)
+    store.create("theta", "theta", first.params)
+    store.save_engine("theta", first)
+    errors: list[Exception] = []
+
+    def writer():
+        try:
+            for i in range(30):
+                store.save_engine("theta", first if i % 2 else second)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader():
+        try:
+            for _ in range(60):
+                loaded, manifest = store.load_engine("theta")
+                assert manifest["state_file"] == "weights.npz"
+                assert loaded.is_fitted
+                assert np.all(np.isfinite(loaded.predict(4).mean))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+
+
 def test_lock_is_reentrant(store: ModelStore):
     with store.lock(), store.lock():
         store.create("inside", "naive")

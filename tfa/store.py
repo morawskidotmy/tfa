@@ -387,42 +387,44 @@ class ModelStore:
             return manifest
 
     def load_engine(self, ref: str, params: dict[str, Any] | None = None):
-        resolved = self.find(ref)
-        if resolved is None:
-            raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
-        manifest = self.read_manifest(resolved)
-        engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"
-        effective = dict(manifest.get("params") or {})
-        if params:
-            effective.update(params)
-        engine = build_engine(engine_name, effective)
-        state: dict[str, Any] = dict(manifest.get("state") or {})
-        state_file = manifest.get("state_file")
-        if state_file is not None:
-            if (
-                not isinstance(state_file, str)
-                or not state_file
-                or Path(state_file).name != state_file
-                or state_file in {".", ".."}
-            ):
-                raise StoreError(f"invalid state_file for {resolved}: {state_file!r}")
-            weights = self.path_for(resolved) / state_file
-            if not weights.is_file():
-                raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
-            try:
-                with np.load(weights, allow_pickle=False) as data:
-                    for key in data.files:
-                        state[key] = data[key]
-            except (OSError, ValueError) as exc:
-                raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
-        if state:
-            try:
-                engine.load_state(state)
-            except Exception as exc:  # noqa: BLE001 - surface incompatible stored state
-                raise StoreError(
-                    f"stored state for {resolved} is incompatible with the requested params: {exc}"
-                ) from exc
-        return engine, manifest
+        with self.lock():
+            resolved = self.find(ref)
+            if resolved is None:
+                raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
+            manifest = self.read_manifest(resolved)
+            engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"
+            effective = dict(manifest.get("params") or {})
+            if params:
+                effective.update(params)
+            engine = build_engine(engine_name, effective)
+            state: dict[str, Any] = dict(manifest.get("state") or {})
+            state_file = manifest.get("state_file")
+            if state_file is not None:
+                if (
+                    not isinstance(state_file, str)
+                    or not state_file
+                    or Path(state_file).name != state_file
+                    or state_file in {".", ".."}
+                ):
+                    raise StoreError(f"invalid state_file for {resolved}: {state_file!r}")
+                weights = self.path_for(resolved) / state_file
+                if not weights.is_file():
+                    raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
+                try:
+                    with np.load(weights, allow_pickle=False) as data:
+                        for key in data.files:
+                            state[key] = data[key]
+                except (OSError, ValueError) as exc:
+                    raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
+            if state:
+                try:
+                    engine.load_state(state)
+                except Exception as exc:  # noqa: BLE001 - surface incompatible stored state
+                    raise StoreError(
+                        f"stored state for {resolved} is incompatible with the requested "
+                        f"params: {exc}"
+                    ) from exc
+            return engine, manifest
 
     def set_engine_params(self, ref: str, params: dict[str, Any]) -> dict[str, Any]:
         return self.update(ref, params=params)

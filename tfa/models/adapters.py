@@ -370,24 +370,53 @@ class HFEngine(_AdapterEngine):
     def predict(self, horizon: int) -> Forecast:
         if not self._fitted:
             raise ModelError(f"{self.name}: model is not fitted")
+        horizon = max(1, int(horizon))
         samples = self._samples(horizon)
-        if samples is None or samples.size == 0:
+        if samples is None or np.asarray(samples).size == 0:
             return super().predict(horizon)
-        samples = np.nan_to_num(samples, nan=0.0)
+        samples = np.asarray(samples, dtype=float)
+        if samples.ndim == 1:
+            samples = samples.reshape(1, -1)
+        elif samples.ndim != 2:
+            samples = samples.reshape(samples.shape[0], -1)
+        samples = np.where(np.isfinite(samples), samples, 0.0)
+        if samples.shape[1] < horizon:
+            samples = np.pad(samples, ((0, 0), (0, horizon - samples.shape[1])), mode="edge")
+        samples = samples[:, :horizon]
         mean = samples.mean(axis=0)
+        lower80 = np.quantile(samples, 0.1, axis=0)
+        upper80 = np.quantile(samples, 0.9, axis=0)
+        lower95 = np.quantile(samples, 0.025, axis=0)
+        upper95 = np.quantile(samples, 0.975, axis=0)
+        if not all(
+            np.all(np.isfinite(array)) for array in (mean, lower80, upper80, lower95, upper95)
+        ):
+            raise ModelError(f"{self.name}: produced a non-finite forecast")
+        if self._nonnegative:
+            mean = np.maximum(mean, 0.0)
+            lower80 = np.maximum(lower80, 0.0)
+            upper80 = np.maximum(upper80, 0.0)
+            lower95 = np.maximum(lower95, 0.0)
+            upper95 = np.maximum(upper95, 0.0)
         return Forecast(
-            mean=mean[:horizon],
-            lower80=np.quantile(samples, 0.1, axis=0)[:horizon],
-            upper80=np.quantile(samples, 0.9, axis=0)[:horizon],
-            lower95=np.quantile(samples, 0.025, axis=0)[:horizon],
-            upper95=np.quantile(samples, 0.975, axis=0)[:horizon],
+            mean=mean,
+            lower80=lower80,
+            upper80=upper80,
+            lower95=lower95,
+            upper95=upper95,
         )
 
     def _predict(self, horizon: int) -> np.ndarray:
         samples = self._samples(horizon)
         if samples is None:
             return np.full(horizon, float(self.context_[-1]))
-        return np.asarray(samples, float).mean(axis=0)[:horizon]
+        samples = np.asarray(samples, dtype=float)
+        if samples.ndim == 1:
+            samples = samples.reshape(1, -1)
+        samples = np.where(np.isfinite(samples), samples, 0.0)
+        if samples.shape[1] < horizon:
+            samples = np.pad(samples, ((0, 0), (0, horizon - samples.shape[1])), mode="edge")
+        return samples[:, :horizon].mean(axis=0)
 
 
 class NeuralForecastEngine(_AdapterEngine):

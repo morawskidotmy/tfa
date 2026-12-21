@@ -28,6 +28,7 @@ import pandas as pd
 
 from .data import DataError, SeriesData, load_data
 from .runtime import (
+    MAX_EPOCHS,
     Runtime,
     RuntimeError_,
     Session,
@@ -40,6 +41,38 @@ from .runtime import (
 
 Event = dict[str, Any]
 Callback = Callable[[Event], None]
+
+
+def _live_number(
+    value: Any, name: str, *, positive: bool = False, minimum: float | None = None
+) -> float:
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    if positive and number <= 0:
+        raise ValueError(f"{name} must be positive")
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{name} must be >= {minimum:g}")
+    return number
+
+
+def _live_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(f"{name} must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if number < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return number
 
 
 @dataclass
@@ -70,6 +103,23 @@ class LiveOptions:
     market_end: Any = None
     market_interval: str | int | None = None
     market_outcome: str | None = None
+
+    def __post_init__(self) -> None:
+        self.interval = _live_number(self.interval, "interval", positive=True)
+        self.retrain_interval = _live_number(self.retrain_interval, "retrain_interval", minimum=0.0)
+        self.duration = _live_number(self.duration, "duration", minimum=0.0)
+        self.train_timeout = _live_number(self.train_timeout, "train_timeout", positive=True)
+        self.max_updates = _live_int(self.max_updates, "max_updates", minimum=0)
+        if self.horizon is not None:
+            self.horizon = _validate_horizon(self.horizon)
+        if self.epochs is not None:
+            self.epochs = _live_int(self.epochs, "epochs", minimum=0)
+            if self.epochs > MAX_EPOCHS:
+                raise ValueError(f"epochs must be <= {MAX_EPOCHS}")
+        if self.lr is not None:
+            self.lr = _live_number(self.lr, "lr", positive=True)
+            if self.lr > 10:
+                raise ValueError("lr must be <= 10")
 
 
 class FeedbackTracker:
@@ -531,6 +581,9 @@ class LiveRunner:
                 else:
                     engine.fit(y)
                     result = {"engine": engine.name, "epochs": 0, "loss": None}
+                check = engine.predict(self._horizon)
+                if not np.all(np.isfinite(check.mean)):
+                    raise RuntimeError_("trained model produced a non-finite forecast")
                 if self._trainer_stop.is_set() or self.stop_event.is_set():
                     break
                 with self._state_lock:

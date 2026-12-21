@@ -95,9 +95,20 @@ def _split_targets(value: str | None) -> list[str]:
 MAX_HORIZON = 10000
 MAX_EPOCHS = 100000
 MAX_CHANGEPOINTS = 50
+MAX_LAGS = 1024
+MAX_HIDDEN_LAYERS = 8
+MAX_HIDDEN_WIDTH = 1024
+MAX_BATCH_SIZE = 100000
+MAX_FOURIER = 50
+MAX_SEASONALITY = 10000
 
 
 def _validate_params(value: Any, label: str = "params") -> None:
+    if label == "params":
+        if value is None:
+            return
+        if not isinstance(value, dict):
+            raise RuntimeError_("params must be a JSON object")
     if value is None or isinstance(value, bool):
         return
     if isinstance(value, str):
@@ -122,8 +133,59 @@ def _validate_params(value: Any, label: str = "params") -> None:
 
 
 def _validate_limits(params: dict[str, Any] | None) -> None:
+    if params is None:
+        return
+    if not isinstance(params, dict):
+        raise RuntimeError_("params must be a JSON object")
     if not params:
         return
+    if params.get("lags") is not None:
+        try:
+            lags = int(params["lags"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.lags must be an integer") from exc
+        if lags < 0 or lags > MAX_LAGS:
+            raise RuntimeError_(f"params.lags must be between 0 and {MAX_LAGS}")
+    if params.get("hidden") is not None:
+        raw_hidden = params["hidden"]
+        if isinstance(raw_hidden, str):
+            parts: list[Any] = [part.strip() for part in raw_hidden.split(",") if part.strip()]
+        elif isinstance(raw_hidden, (list, tuple)):
+            parts = list(raw_hidden)
+        else:
+            raise RuntimeError_("params.hidden must be a comma-separated list or array")
+        if len(parts) > MAX_HIDDEN_LAYERS:
+            raise RuntimeError_(f"params.hidden may have at most {MAX_HIDDEN_LAYERS} layers")
+        for part in parts:
+            try:
+                width = int(part)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError_("params.hidden widths must be integers") from exc
+            if width < 1 or width > MAX_HIDDEN_WIDTH:
+                raise RuntimeError_(
+                    f"params.hidden widths must be between 1 and {MAX_HIDDEN_WIDTH}"
+                )
+    if params.get("batch_size") is not None:
+        try:
+            batch_size = int(params["batch_size"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.batch_size must be an integer") from exc
+        if batch_size < 1 or batch_size > MAX_BATCH_SIZE:
+            raise RuntimeError_(f"params.batch_size must be between 1 and {MAX_BATCH_SIZE}")
+    if params.get("fourier") is not None:
+        try:
+            fourier = int(params["fourier"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.fourier must be an integer") from exc
+        if fourier < 0 or fourier > MAX_FOURIER:
+            raise RuntimeError_(f"params.fourier must be between 0 and {MAX_FOURIER}")
+    if params.get("seasonality") is not None:
+        try:
+            seasonality = int(params["seasonality"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError_("params.seasonality must be an integer") from exc
+        if seasonality < 0 or seasonality > MAX_SEASONALITY:
+            raise RuntimeError_(f"params.seasonality must be between 0 and {MAX_SEASONALITY}")
     if params.get("changepoints") is not None:
         try:
             count = int(params["changepoints"])
