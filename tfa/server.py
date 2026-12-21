@@ -454,7 +454,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             return source
         return {"source": source, **options}
 
-    def _manifest_data(self, model: str) -> Any:
+    def _manifest_source(self, model: str) -> tuple[Any, dict[str, Any]]:
         manifest, _ = self.runtime.resolve(model)
         data = manifest.get("data") or {}
         source = data.get("source")
@@ -463,7 +463,15 @@ class TFAHandler(BaseHTTPRequestHandler):
                 "no data supplied; pass `data`, `source`, `csv` or `values`, "
                 "or train the model with a data source first"
             )
-        return source
+        defaults = {
+            "fill": data.get("fill") or manifest.get("fill"),
+            "freq": data.get("freq") or manifest.get("freq"),
+            "time_column": data.get("time_column") or manifest.get("time_column"),
+        }
+        return source, {key: value for key, value in defaults.items() if value is not None}
+
+    def _manifest_data(self, model: str) -> Any:
+        return self._manifest_source(model)[0]
 
     def _pull(self, body: dict[str, Any]):
         name = self._required(body, "name", "model")
@@ -504,8 +512,9 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _forecast(self, body: dict[str, Any]) -> dict[str, Any]:
         model = self._required(body, "model", "name")
         data = self._data(body)
+        defaults: dict[str, Any] = {}
         if data is None:
-            data = self._manifest_data(model)
+            data, defaults = self._manifest_source(model)
         with self.runtime.session(
             model,
             "forecast",
@@ -522,9 +531,13 @@ class TFAHandler(BaseHTTPRequestHandler):
                 fit=_bool_field(body, "fit", True),
                 evaluate_=_bool_alias(body, "evaluate", "evaluate_", True),
                 save=_bool_field(body, "save", False),
-                fill=body.get("fill", "interpolate"),
-                freq=body.get("freq"),
-                time_column=body.get("time_column"),
+                fill=body.get("fill")
+                if body.get("fill") is not None
+                else defaults.get("fill", "interpolate"),
+                freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
+                time_column=body.get("time_column")
+                if body.get("time_column") is not None
+                else defaults.get("time_column"),
                 include_history=_bool_alias(body, "history", "include_history", True),
                 session=session,
             )
@@ -533,24 +546,30 @@ class TFAHandler(BaseHTTPRequestHandler):
 
     def _inspect(self, body: dict[str, Any]) -> dict[str, Any]:
         data = self._data(body)
+        defaults: dict[str, Any] = {}
         if data is None:
             model = body.get("model") or body.get("name")
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
-            data = self._manifest_data(model)
+            data, defaults = self._manifest_source(model)
         return self.runtime.inspect_data(
             data,
             target=body.get("target"),
-            freq=body.get("freq"),
-            time_column=body.get("time_column"),
-            fill=body.get("fill", "interpolate"),
+            freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
+            time_column=body.get("time_column")
+            if body.get("time_column") is not None
+            else defaults.get("time_column"),
+            fill=body.get("fill")
+            if body.get("fill") is not None
+            else defaults.get("fill", "interpolate"),
         )
 
     def _train(self, body: dict[str, Any]) -> dict[str, Any]:
         model = self._required(body, "model", "name")
         data = self._data(body)
+        defaults: dict[str, Any] = {}
         if data is None:
-            data = self._manifest_data(model)
+            data, defaults = self._manifest_source(model)
         with self.runtime.session(
             model,
             "train",
@@ -567,9 +586,13 @@ class TFAHandler(BaseHTTPRequestHandler):
                 holdout=body.get("holdout"),
                 epochs=body.get("epochs"),
                 lr=body.get("lr"),
-                fill=body.get("fill", "interpolate"),
-                freq=body.get("freq"),
-                time_column=body.get("time_column"),
+                fill=body.get("fill")
+                if body.get("fill") is not None
+                else defaults.get("fill", "interpolate"),
+                freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
+                time_column=body.get("time_column")
+                if body.get("time_column") is not None
+                else defaults.get("time_column"),
                 save=_bool_field(body, "save", True),
                 from_scratch=_bool_field(body, "from_scratch", True),
                 session=session,
@@ -581,8 +604,9 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _live(self, body: dict[str, Any]) -> None:
         model = self._required(body, "model", "name")
         source = self._data(body)
+        defaults: dict[str, Any] = {}
         if source is None:
-            source = self._manifest_data(model)
+            source, defaults = self._manifest_source(model)
 
         def option(key: str, default: Any) -> Any:
             value = body.get(key)
@@ -598,9 +622,9 @@ class TFAHandler(BaseHTTPRequestHandler):
             retrain_interval=option("retrain_interval", 0.0),
             epochs=body.get("epochs"),
             lr=body.get("lr"),
-            fill=body.get("fill", "interpolate"),
-            freq=body.get("freq"),
-            time_column=body.get("time_column"),
+            fill=option("fill", defaults.get("fill", "interpolate")),
+            freq=option("freq", defaults.get("freq")),
+            time_column=option("time_column", defaults.get("time_column")),
             save=_bool_field(body, "save", True),
             fit_initial=_bool_field(body, "fit_initial", True),
             emit=body.get("emit", "change"),

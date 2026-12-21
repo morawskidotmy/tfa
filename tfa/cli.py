@@ -115,7 +115,7 @@ def _add_data_args(parser: argparse.ArgumentParser, *, required: bool = False) -
     parser.add_argument(
         "--fill",
         choices=["interpolate", "ffill", "drop", "zero", "none"],
-        default="interpolate",
+        default=None,
         help="missing-value policy",
     )
     parser.add_argument(
@@ -223,7 +223,7 @@ def _fmt_params(value: Any) -> str:
     return f"{number:.0f}"
 
 
-def _source_from_manifest(runtime: Runtime, model: str) -> str:
+def _source_from_manifest(runtime: Runtime, model: str) -> tuple[str, dict[str, Any]]:
     manifest, _ = runtime.resolve(model)
     data = manifest.get("data") or {}
     source = data.get("source")
@@ -231,7 +231,12 @@ def _source_from_manifest(runtime: Runtime, model: str) -> str:
         raise ValueError(
             f"model {manifest.get('name')} has no saved data source; pass --data <file>"
         )
-    return source
+    defaults = {
+        "fill": data.get("fill") or manifest.get("fill"),
+        "freq": data.get("freq") or manifest.get("freq"),
+        "time_column": data.get("time_column") or manifest.get("time_column"),
+    }
+    return source, {key: value for key, value in defaults.items() if value is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +244,16 @@ def _source_from_manifest(runtime: Runtime, model: str) -> str:
 # ---------------------------------------------------------------------------
 def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
     params = parse_params(args.param)
+    wrapped = _market_source(args.data, args)
+    defaults: dict[str, Any] = {}
+    if client is not None:
+        data: Any = _client_data(args.data, args)
+    else:
+        assert runtime is not None
+        if wrapped is not None:
+            data = wrapped
+        else:
+            data, defaults = _source_from_manifest(runtime, args.model)
     options = {
         "target": args.target,
         "horizon": args.horizon,
@@ -246,16 +261,18 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
         "fit": not args.no_fit,
         "evaluate_": not args.no_eval,
         "save": args.save,
-        "fill": args.fill,
-        "freq": args.freq,
-        "time_column": args.time_column,
+        "fill": args.fill
+        if client is not None
+        else (args.fill or defaults.get("fill") or "interpolate"),
+        "freq": args.freq if client is not None else (args.freq or defaults.get("freq")),
+        "time_column": args.time_column
+        if client is not None
+        else (args.time_column or defaults.get("time_column")),
     }
-    wrapped = _market_source(args.data, args)
     if client is not None:
-        result = client.forecast(args.model, _client_data(args.data, args), **options)
+        result = client.forecast(args.model, data, **options)
     else:
         assert runtime is not None
-        data = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
         result = runtime.forecast(args.model, data, **options)
     if args.json:
         _json_print(result)
@@ -266,6 +283,16 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
 
 def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
     params = parse_params(args.param)
+    wrapped = _market_source(args.data, args)
+    defaults: dict[str, Any] = {}
+    if client is not None:
+        data: Any = _client_data(args.data, args)
+    else:
+        assert runtime is not None
+        if wrapped is not None:
+            data = wrapped
+        else:
+            data, defaults = _source_from_manifest(runtime, args.model)
     options = {
         "target": args.target,
         "horizon": args.horizon,
@@ -273,18 +300,20 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
         "holdout": args.holdout,
         "epochs": args.epochs,
         "lr": args.lr,
-        "fill": args.fill,
-        "freq": args.freq,
-        "time_column": args.time_column,
+        "fill": args.fill
+        if client is not None
+        else (args.fill or defaults.get("fill") or "interpolate"),
+        "freq": args.freq if client is not None else (args.freq or defaults.get("freq")),
+        "time_column": args.time_column
+        if client is not None
+        else (args.time_column or defaults.get("time_column")),
         "save": not args.no_save,
         "from_scratch": not args.finetune,
     }
-    wrapped = _market_source(args.data, args)
     if client is not None:
-        result = client.train(args.model, _client_data(args.data, args), **options)
+        result = client.train(args.model, data, **options)
     else:
         assert runtime is not None
-        data = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
         result = runtime.train(args.model, data, **options)
     if args.json:
         _json_print(result)
@@ -559,7 +588,7 @@ def cmd_data(args, client: Client | None, runtime: Runtime | None) -> int:
         "target": args.target,
         "freq": args.freq,
         "time_column": args.time_column,
-        "fill": args.fill,
+        "fill": args.fill if client is not None else (args.fill or "interpolate"),
     }
     wrapped = _market_source(args.data, args)
     info = (
@@ -635,7 +664,11 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
         return 1 if failed else 0
 
     assert runtime is not None
-    source = wrapped if wrapped is not None else _source_from_manifest(runtime, args.model)
+    defaults: dict[str, Any] = {}
+    if wrapped is not None:
+        source = wrapped
+    else:
+        source, defaults = _source_from_manifest(runtime, args.model)
     options = LiveOptions(
         model=args.model,
         source=source,
@@ -646,9 +679,9 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
         retrain_interval=args.retrain_interval,
         epochs=args.epochs,
         lr=args.lr,
-        fill=args.fill,
-        freq=args.freq,
-        time_column=args.time_column,
+        fill=args.fill or defaults.get("fill") or "interpolate",
+        freq=args.freq or defaults.get("freq"),
+        time_column=args.time_column or defaults.get("time_column"),
         save=not args.no_save,
         fit_initial=not args.no_fit_initial,
         emit=args.emit,
@@ -806,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     data.add_argument(
         "--fill",
         choices=["interpolate", "ffill", "drop", "zero", "none"],
-        default="interpolate",
+        default=None,
     )
     _add_market_args(data)
     _add_output(data)
@@ -835,7 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument(
         "--fill",
         choices=["interpolate", "ffill", "drop", "zero", "none"],
-        default="interpolate",
+        default=None,
     )
     _add_market_args(live)
     live.add_argument("--max-updates", type=int, default=0)

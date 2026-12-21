@@ -173,6 +173,41 @@ def test_table_rendering(csv_path: Path, capsys):
     assert "sales" in out
 
 
+def test_inline_training_does_not_persist_fake_source(tmp_path: Path, capsys):
+    rows = ["ds,y"] + [f"2024-01-{i:02d},{i}" for i in range(1, 25)]
+    inline = "\n".join(rows)
+    assert main(["train", "theta", "-d", inline, "--horizon", "3", "--json"]) == 0
+    capsys.readouterr()
+    assert main(["show", "theta", "--json"]) == 0
+    shown = _json(capsys)
+    assert shown["manifest"]["data"]["source"] == ""
+    capsys.readouterr()
+    assert main(["run", "theta", "--json"]) == 1
+    assert "no saved data source" in capsys.readouterr().err.lower()
+
+
+def test_manifest_fill_and_time_column_defaults(tmp_path: Path, capsys):
+    path = tmp_path / "missing.csv"
+    path.write_text(
+        "date,sales\n"
+        + "2024-01-01,1\n2024-01-02,2\n2024-01-03,\n2024-01-04,4\n"
+        + "2024-01-05,5\n2024-01-06,6\n2024-01-07,7\n2024-01-08,8\n",
+        encoding="utf-8",
+    )
+    assert (
+        main(["train", "mean", "-d", str(path), "--fill", "ffill", "--horizon", "2", "--json"]) == 0
+    )
+    capsys.readouterr()
+    assert main(["show", "mean", "--json"]) == 0
+    manifest = _json(capsys)["manifest"]
+    assert manifest["data"]["fill"] == "ffill"
+    assert manifest["data"]["time_column"] == "date"
+    capsys.readouterr()
+    assert main(["run", "mean", "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["values"] == [4.375, 4.375]
+
+
 def test_errors(csv_path: Path, capsys):
     assert main(["run", "definitely-not-real", "-d", str(csv_path)]) == 1
     assert "unknown model" in capsys.readouterr().err.lower()

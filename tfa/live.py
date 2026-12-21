@@ -34,6 +34,7 @@ from .runtime import (
     RuntimeError_,
     Session,
     _clip_probability_forecast,
+    _persisted_source,
     _round,
     _timestamp,
     _validate_horizon,
@@ -308,6 +309,18 @@ def _is_market_source(source: Any) -> bool:
     return isinstance(source, str) and markets.is_market_url(source)
 
 
+def _market_url_kind(source: Any) -> str | None:
+    if isinstance(source, dict):
+        source = source.get("source")
+    if not isinstance(source, str) or not markets.is_market_url(source):
+        return None
+    try:
+        ref = markets.detect(source)
+    except Exception:  # noqa: BLE001
+        return None
+    return ref.kind if ref is not None else None
+
+
 class LiveRunner:
     def __init__(self, runtime: Runtime, options: LiveOptions, session: Session | None = None):
         self.runtime = runtime
@@ -379,9 +392,15 @@ class LiveRunner:
             except (OSError, TypeError):
                 pass
         target = self.options.target
-        if target and _is_market_source(source):
-            # Keep every candidate column in memory; the explicit target is
-            # selected for scoring/forecasting after loading.
+        market_series = str(self.options.market_series or "price")
+        if (
+            target
+            and _market_url_kind(source) == "event"
+            and market_series == "price"
+            and target not in {"price", "volume", "open_interest"}
+        ):
+            # Event URLs expand to candidate contracts; keep every candidate
+            # column in memory and select the explicit target after loading.
             target = None
         series = load_data(
             source,
@@ -536,11 +555,13 @@ class LiveRunner:
                     "target": self._target,
                     "freq": self._series.freq,
                     "data": {
-                        "source": self._series.source,
+                        "source": _persisted_source(self._series.source),
                         "rows": self._series.n,
                         "span": self._series.span,
                         "freq": self._series.freq,
                         "target": self._target,
+                        "time_column": self.options.time_column or self._series.time_col,
+                        "fill": self.options.fill,
                     },
                     "metrics": self._tracker.metrics(),
                     "trained_at": now_iso(),
@@ -759,11 +780,17 @@ class LiveRunner:
             self._emit({"event": "ready", "model": self._ref, "target": self._target})
 
             while not stop.is_set():
-                if self.options.duration and time.monotonic() - started >= self.options.duration:
-                    break
+                remaining: float | None = None
+                if self.options.duration:
+                    remaining = self.options.duration - (time.monotonic() - started)
+                    if remaining <= 0:
+                        break
                 if self.options.max_updates and self._updates >= self.options.max_updates:
                     break
-                if stop.wait(max(0.05, float(self.options.interval))):
+                wait_time = max(0.05, float(self.options.interval))
+                if remaining is not None:
+                    wait_time = min(wait_time, remaining)
+                if stop.wait(wait_time):
                     break
                 try:
                     snapshot = self._load()

@@ -337,9 +337,9 @@ class CrostonEngine(BaseEngine):
         last = int(nonzero[0])
         for t in range(1, n):
             if y[t] > 0:
-                z += alpha * (y[t] - z)
                 if t != last:
                     gap = t - last
+                    z += alpha * (y[t] - z)
                     p += alpha * (gap - p)
                     last = t
                 rate = z / max(p, 1e-9)

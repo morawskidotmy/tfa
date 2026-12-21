@@ -675,6 +675,26 @@ def test_malformed_origin_and_partial_live_headers(live_server):
     ]
 
 
+def test_manifest_defaults_applied_on_data_less_forecast(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "missing.csv"
+    path.write_text(
+        "date,sales\n"
+        + "2024-01-01,1\n2024-01-02,2\n2024-01-03,\n2024-01-04,4\n"
+        + "2024-01-05,5\n2024-01-06,6\n2024-01-07,7\n2024-01-08,8\n",
+        encoding="utf-8",
+    )
+    client = Client(url)
+    client.train("mean", str(path), fill="ffill", horizon=2, save=True)
+    result = client.forecast("mean", horizon=2, evaluate=False)
+    assert result["values"] == [4.375, 4.375]
+    assert result["freq"] == "D"
+    inline = "ds,y\n" + "".join(f"2024-01-{i:02d},{i}\n" for i in range(1, 25))
+    client.train("theta", {"csv": inline}, horizon=2, save=True)
+    with pytest.raises(ClientError, match="no data supplied"):
+        client.forecast("theta")
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

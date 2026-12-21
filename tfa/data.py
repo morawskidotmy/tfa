@@ -758,16 +758,20 @@ def _normalize(
     if any(values[col].nunique(dropna=True) <= 1 for col in values.columns):
         warnings.append("at least one target is constant")
 
+    if market_meta:
+        source_type = "market"
+    elif "://" in source:
+        source_type = "url"
+    elif source in {"inline", "stdin", "dataframe", "series"}:
+        source_type = source
+    else:
+        source_type = Path(source).suffix.lstrip(".") or "file"
     meta = {
         "rows": int(len(values)),
         "targets": targets,
         "time_column": time_col,
         "freq": normalized,
-        "source_type": "market"
-        if market_meta
-        else "url"
-        if "://" in source
-        else (Path(source).suffix.lstrip(".") or "file"),
+        "source_type": source_type,
     }
     if market_meta:
         meta["market"] = market_meta
@@ -775,7 +779,7 @@ def _normalize(
         title = str(market_meta.get("title") or "market")
         if status in {"closed", "resolved", "settled"}:
             warnings.append(f"market is closed/resolved: {title}")
-        if targets and targets[0] == "price":
+        if targets and targets[0] == "price" and market_meta.get("market_type") != "perpetual":
             target_values = values[targets[0]].to_numpy(dtype=float)
             if target_values.size:
                 low, high = float(np.nanmin(target_values)), float(np.nanmax(target_values))

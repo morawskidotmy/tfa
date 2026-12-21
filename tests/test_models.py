@@ -281,6 +281,18 @@ def test_croston_does_not_let_first_demand_corrupt_interval():
     assert engine.last_idx_ == 6
 
 
+def test_croston_shift_invariance_and_z_update():
+    first = build_engine("croston", {"alpha": 0.5}).fit(
+        np.array([0, 0, 5, 0, 0, 0, 7, 0], dtype=float)
+    )
+    shifted = build_engine("croston", {"alpha": 0.5}).fit(
+        np.array([0, 5, 0, 0, 0, 7, 0], dtype=float)
+    )
+    assert first.z_ == pytest.approx(shifted.z_)
+    assert first.p_ == pytest.approx(shifted.p_)
+    np.testing.assert_allclose(first.fitted_[1:], shifted.fitted_)
+
+
 def test_smoothing_respects_partial_parameter_overrides():
     y = 10 + np.arange(60, dtype=float) * 0.5 + 3 * np.sin(2 * np.pi * np.arange(60) / 12)
     holt = build_engine("holt", {"alpha": 0.5}).fit(y)

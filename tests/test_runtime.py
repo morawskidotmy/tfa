@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tfa.data import DataError, SeriesData
+from tfa.data import DataError, SeriesData, load_data
 from tfa.models import UnknownModelError
 from tfa.runtime import Runtime
 from tfa.store import ModelNotFound
@@ -467,6 +467,26 @@ def test_create_does_not_hold_store_lock_while_training(
         thread.join(timeout=5)
     assert not errors
     assert runtime.store.exists("slow")
+
+
+def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    values = np.linspace(3.60, 3.75, 12)
+    meta = {
+        "provider": "kalshi",
+        "market_type": "perpetual",
+        "price_unit": "USD per contract",
+        "series_kind": "price",
+        "title": "Gold",
+    }
+    frame = pd.DataFrame({"price": values}, index=index)
+    frame.attrs["market"] = meta
+    frame.attrs["target"] = "price"
+    series = load_data(frame)
+    assert not any("effectively resolved" in warning for warning in series.warnings)
+    result = runtime.forecast("naive", series, horizon=2, evaluate_=False)
+    assert result["values"] == pytest.approx([values[-1], values[-1]])
+    assert not any("effectively resolved" in warning for warning in result["warnings"])
 
 
 def test_forecast_fill_none_rejects_missing_values(runtime: Runtime, tmp_path: Path):

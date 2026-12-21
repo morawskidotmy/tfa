@@ -92,6 +92,22 @@ def _split_targets(value: str | None) -> list[str]:
     return [piece.strip() for piece in str(value).split(",") if piece.strip()]
 
 
+def _persisted_source(source: Any) -> str:
+    if not isinstance(source, str) or not source:
+        return ""
+    if source.startswith(("http://", "https://")):
+        return source
+    if source in {"inline", "stdin", "dataframe", "series"}:
+        return ""
+    path = Path(source).expanduser()
+    try:
+        if path.exists():
+            return str(path.resolve())
+    except OSError:
+        return ""
+    return str(path) if path.is_absolute() else ""
+
+
 MAX_HORIZON = 10000
 MAX_EPOCHS = 100000
 MAX_CHANGEPOINTS = 50
@@ -232,7 +248,7 @@ def _validate_limits(params: dict[str, Any] | None) -> None:
 
 
 def _clip_probability_forecast(forecast, market_meta: dict[str, Any] | None, target: str):
-    if not market_meta:
+    if not market_meta or market_meta.get("market_type") == "perpetual":
         return forecast
     if target != "price" and market_meta.get("series_kind") != "candidate_probability":
         return forecast
@@ -815,11 +831,13 @@ class Runtime:
                         "target": column,
                         "freq": series.freq,
                         "data": {
-                            "source": series.source,
+                            "source": _persisted_source(series.source),
                             "rows": series.n,
                             "span": series.span,
                             "freq": series.freq,
                             "target": column,
+                            "time_column": series.time_col,
+                            "fill": fill,
                         },
                         "metrics": eval_metrics,
                         "trained_at": now_iso(),
@@ -1001,11 +1019,13 @@ class Runtime:
 
         trained_at = now_iso()
         data_summary = {
-            "source": series.source,
+            "source": _persisted_source(series.source),
             "rows": series.n,
             "span": series.span,
             "freq": series.freq,
             "target": column,
+            "time_column": series.time_col,
+            "fill": fill,
         }
         if save:
             manifest = self.store.save_engine(

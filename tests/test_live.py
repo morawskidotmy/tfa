@@ -557,6 +557,102 @@ def test_live_market_explicit_target_keeps_all_candidates(runtime, monkeypatch):
     assert len(initial["market_items"]) == 3
 
 
+def test_live_single_market_explicit_series_target(runtime, monkeypatch):
+    import tfa.live as live_module
+
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "price": np.linspace(0.4, 0.5, 12),
+            "volume": np.linspace(1000, 2200, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=["price", "volume"],
+        freq="D",
+        source="kalshi-market",
+        meta={"market": {"provider": "kalshi", "series_kind": "price"}},
+    )
+    seen_targets: list[object] = []
+
+    def fake_load(source, **kwargs):
+        seen_targets.append(kwargs.get("target"))
+        return series
+
+    monkeypatch.setattr(live_module, "load_data", fake_load)
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source="https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc/kxhighny-24dec31-t71",
+        target="volume",
+        interval=0.05,
+        horizon=2,
+        retrain=False,
+        save=False,
+        duration=0.12,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert seen_targets and all(target == "volume" for target in seen_targets)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "volume"
+    assert initial["values"] == pytest.approx([2200.0, 2200.0])
+
+
+def test_live_runner_duration_does_not_overshoot_interval(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=5.0,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    events: list[dict] = []
+    started = time.monotonic()
+    LiveRunner(runtime, options).run(events.append)
+    assert time.monotonic() - started < 1.0
+    assert events[-1]["event"] == "stopped"
+
+
+def test_live_perpetual_market_not_clipped(runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    values = np.linspace(3.60, 3.75, 12)
+    series = SeriesData(
+        frame=pd.DataFrame({"price": values}, index=index),
+        targets=["price"],
+        freq="D",
+        source="kalshi-perps",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "market_type": "perpetual",
+                "price_unit": "USD per contract",
+                "series_kind": "price",
+            }
+        },
+    )
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        target="price",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["values"] == pytest.approx([values[-1], values[-1]])
+
+
 def test_live_trainer_sequence_dedupes_debounced_requests(runtime, monkeypatch):
     from tfa.models import build_engine
 
