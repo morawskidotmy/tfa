@@ -472,6 +472,7 @@ class NeuralForecastEngine(_AdapterEngine):
         nf.fit(frame)
         self._nf = nf
         self._klass = cls
+        self.trained_horizon_ = horizon
         self._history = y.copy()
         fitted = np.empty_like(y)
         fitted[0] = y[0]
@@ -481,7 +482,7 @@ class NeuralForecastEngine(_AdapterEngine):
     def _predict(self, horizon: int) -> np.ndarray:
         import pandas as pd  # pragma: no cover - imported with backend
 
-        trained_h = int(self.params.get("horizon") or 24)
+        trained_h = int(getattr(self, "trained_horizon_", None) or self.params.get("horizon") or 24)
         if horizon > trained_h:
             raise OptionalBackendError(
                 f"{self.name}: trained for horizon {trained_h}; retrain with "

@@ -20,7 +20,15 @@ import numpy as np
 import pandas as pd
 
 from . import catalog, config, markets
-from .data import DataError, SeriesData, load_data
+from .data import (
+    DataError,
+    SeriesData,
+    is_source_wrapper,
+    load_data,
+    unwrap_source,
+    wrapper_fields,
+    wrapper_options,
+)
 from .metrics import clean_metrics, evaluate
 from .modelfile import Modelfile, ModelfileError
 from .modelfile import parse as parse_modelfile
@@ -129,9 +137,7 @@ def _market_persist_options(series: SeriesData) -> dict[str, Any] | None:
 
 
 def _market_series_requested(data: Any) -> bool:
-    if isinstance(data, dict):
-        return data.get("series") is not None or data.get("market_series") is not None
-    return False
+    return is_source_wrapper(data) and "series" in wrapper_options(data)
 
 
 def _canonical_targets(series: SeriesData, target: str | None) -> str | None:
@@ -381,6 +387,9 @@ class Runtime:
             local = None
         if local is not None and (self.store.path_for(local) / "manifest.json").is_file():
             self.store.read_manifest(local)
+        corrupt = self.store.find_corrupt(ref)
+        if corrupt is not None:
+            self.store.read_manifest(corrupt)
         entry = self._lookup(ref)
         if entry is None:
             raise self._unknown(ref)
@@ -462,15 +471,12 @@ class Runtime:
             return data
         if isinstance(data, str) and markets.is_market_url(data):
             return {"source": data, **persisted}
-        if (
-            isinstance(data, dict)
-            and isinstance(data.get("source"), str)
-            and not any(key in data for key in ("values", "csv", "data"))
-            and markets.is_market_url(data["source"])
-        ):
-            merged = dict(persisted)
-            merged.update({key: value for key, value in data.items() if key != "source"})
-            return {"source": data["source"], **merged}
+        if is_source_wrapper(data):
+            leaf = unwrap_source(data)
+            if isinstance(leaf, str) and markets.is_market_url(leaf):
+                merged = dict(persisted)
+                merged.update(wrapper_fields(data))
+                return {"source": leaf, **merged}
         return data
 
     def _load_series(
@@ -487,7 +493,11 @@ class Runtime:
             return data
         explicit_market_series = _market_series_requested(data)
         data = self._with_manifest_market_options(data, model)
-        payload_target = data.get("target") if isinstance(data, dict) else None
+        payload_target = (
+            data.get("target")
+            if isinstance(data, dict) and isinstance(data.get("target"), str)
+            else None
+        )
         if target is not None or payload_target is not None or explicit_market_series:
             return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         hint = self._manifest_target_hint(model)
@@ -737,6 +747,8 @@ class Runtime:
     def delete(self, ref: str) -> str:
         resolved = self.store.find(ref)
         if resolved is None:
+            resolved = self.store.find_corrupt(ref)
+        if resolved is None:
             try:
                 canonical = normalize_ref(ref)
             except StoreError as exc:
@@ -861,8 +873,8 @@ class Runtime:
             horizon = _validate_horizon(horizon)
         if target is None and isinstance(data, dict):
             payload_target = data.get("target")
-            if payload_target not in (None, ""):
-                target = str(payload_target)
+            if isinstance(payload_target, str) and payload_target:
+                target = payload_target
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
@@ -889,10 +901,8 @@ class Runtime:
                     shared = (engine, man)
             catalog_entry = self._lookup(man.get("catalog") or man.get("engine") or ref)
             is_adapter_here = catalog_entry is not None and catalog_entry.backend != "builtin"
-            if is_adapter_here:
-                engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
-                if series.freq:
-                    engine.params["freq"] = series.freq
+            if is_adapter_here and series.freq:
+                engine.params["freq"] = series.freq
             season = int(engine.params.get("seasonality") or 0) or infer_seasonality(y)
             eval_metrics: Json = {}
             if evaluate_ and len(y) >= 16:
@@ -1081,8 +1091,8 @@ class Runtime:
                 raise RuntimeError_("holdout must be a non-negative number")
         if target is None and isinstance(data, dict):
             payload_target = data.get("target")
-            if payload_target not in (None, ""):
-                target = str(payload_target)
+            if isinstance(payload_target, str) and payload_target:
+                target = payload_target
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]

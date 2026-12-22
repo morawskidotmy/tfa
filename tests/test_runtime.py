@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -547,6 +548,75 @@ def test_corrupt_custom_manifest_reported_by_resolve_and_show(runtime: Runtime):
     with pytest.raises(RuntimeError, match="corrupt manifest"):
         runtime.show("custom")
     assert runtime.delete("custom") == "custom:latest"
+
+
+def test_dict_payload_target_series_columns_are_data(runtime: Runtime):
+    payload = {
+        "date": [f"2024-02-{i:02d}" for i in range(1, 13)],
+        "series": [float(i) for i in range(1, 13)],
+        "target": [float(100 + i) for i in range(1, 13)],
+    }
+    result = runtime.forecast("theta", payload, horizon=2, evaluate_=False)
+    assert result["target"] == "target"
+
+
+def test_adapter_inference_does_not_overwrite_trained_horizon(runtime: Runtime, csv_path: Path):
+    import pandas as pd
+
+    from tfa.models.adapters import NeuralForecastEngine, OptionalBackendError
+
+    class FakeNF:
+        def predict(self):
+            return pd.DataFrame(
+                {"unique_id": [0] * 4, "ds": list(range(4)), "y": [1.0, 2.0, 3.0, 4.0]}
+            )
+
+    engine = NeuralForecastEngine(klass="PatchTST", horizon=4)
+    engine._fitted = True
+    engine.trained_horizon_ = 4
+    engine._nf = FakeNF()
+    with pytest.raises(OptionalBackendError, match="trained for horizon 4"):
+        engine.predict(5)
+
+    runtime.store.create(
+        "adapter",
+        "patchtst",
+        {"klass": "PatchTST", "horizon": 4},
+        catalog="patchtst",
+        backend="neuralforecast",
+    )
+    manifest = runtime.store.read_manifest("adapter")
+    original_load = runtime.store.load_engine
+    runtime.store.load_engine = lambda ref, params=None: (engine, manifest)
+    try:
+        with pytest.raises(OptionalBackendError, match="trained for horizon 4"):
+            runtime.forecast("adapter", csv_path, horizon=5, fit=False, evaluate_=False)
+        assert engine.params["horizon"] == 4
+    finally:
+        runtime.store.load_engine = original_load
+
+
+def test_corrupt_manifest_case_insensitive_and_display_refs(runtime: Runtime):
+    runtime.store.create("Custom", "naive")
+    manifest = runtime.store.path_for("Custom") / "manifest.json"
+    manifest.write_text("{broken", encoding="utf-8")
+    for ref in ("custom", "CUSTOM"):
+        with pytest.raises(RuntimeError, match="corrupt manifest"):
+            runtime.resolve(ref)
+        with pytest.raises(RuntimeError, match="corrupt manifest"):
+            runtime.show(ref)
+        with pytest.raises(RuntimeError, match="corrupt manifest"):
+            runtime.store.load_engine(ref)
+    assert runtime.delete("custom") == "Custom:latest"
+
+    runtime.store.create("Custom2", "naive", display="My Model")
+    manifest = runtime.store.path_for("Custom2") / "manifest.json"
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    raw["data"] = ["x"]
+    manifest.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt manifest"):
+        runtime.resolve("My Model")
+    assert runtime.delete("My Model") == "Custom2:latest"
 
 
 def test_dict_payload_multi_and_all_targets(runtime: Runtime):

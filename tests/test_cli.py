@@ -331,6 +331,71 @@ def test_manifest_market_options_and_cli_override(monkeypatch, capsys):
     assert calls[-1]["candidates"] == "all"
 
 
+def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsys):
+    from tfa.cli import _client_source
+
+    data = tmp_path / "data.csv"
+    data.write_text("date,y\n2024-01-01,1\n2024-01-02,2\n", encoding="utf-8")
+    recipe = tmp_path / "recipe.Modelfile"
+    recipe.write_text("FROM theta\nTRAIN data.csv\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert _client_source("data.csv") == str(data.resolve())
+    assert _client_source("https://example.com/x.csv") == "https://example.com/x.csv"
+    assert _client_source("date,y\n2024-01-01,1") == "date,y\n2024-01-01,1"
+    assert _client_source("-") == "-"
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def forecast(self, model, data=None, **kwargs):
+            calls.append(("forecast", data))
+            return {"model": model, "values": [1.0], "target": "y"}
+
+        def train(self, model, data=None, **kwargs):
+            calls.append(("train", data))
+            return {"model": model, "values": [1.0], "target": "y"}
+
+        def inspect(self, data=None, **kwargs):
+            calls.append(("inspect", data))
+            return {"rows": 2, "targets": ["y"], "source": "x", "head": []}
+
+        def create(self, name, modelfile, **kwargs):
+            calls.append(("create", kwargs.get("data")))
+            yield {"status": "success", "model": name, "success": True}
+
+    monkeypatch.setattr("tfa.cli.Client", FakeClient)
+    assert main(["-H", "http://daemon", "run", "theta", "-d", "data.csv", "--json"]) == 0
+    capsys.readouterr()
+    assert main(["-H", "http://daemon", "data", "data.csv", "--json"]) == 0
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "-H",
+                "http://daemon",
+                "create",
+                "recipe",
+                "-f",
+                "recipe.Modelfile",
+                "-d",
+                "data.csv",
+                "--no-train",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert calls == [
+        ("forecast", str(data.resolve())),
+        ("inspect", str(data.resolve())),
+        ("create", str(data.resolve())),
+    ]
+
+
 def test_errors(csv_path: Path, capsys):
     assert main(["run", "definitely-not-real", "-d", str(csv_path)]) == 1
     assert "unknown model" in capsys.readouterr().err.lower()

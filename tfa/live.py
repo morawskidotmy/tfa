@@ -148,7 +148,7 @@ class FeedbackTracker:
         self.inside95 = 0
         self.naive_sum = 0.0
         self.naive_n = 0
-        self.per_step: dict[int, list[float]] = {}
+        self.per_step: dict[int, dict[str, float]] = {}
         self.last_key: Any = None
         self.last_value: float | None = None
         self.lock = threading.RLock()
@@ -238,7 +238,9 @@ class FeedbackTracker:
                 self.sq_err += error * error
                 self.bias += error
                 step = int(info["step"])
-                self.per_step.setdefault(step, []).append(abs(error))
+                bucket = self.per_step.setdefault(step, {"sum": 0.0, "n": 0.0})
+                bucket["sum"] += abs(error)
+                bucket["n"] += 1.0
                 if (
                     info.get("lower80") is not None
                     and info.get("upper80") is not None
@@ -289,11 +291,11 @@ class FeedbackTracker:
                 mae = rmse = bias = mase = coverage80 = coverage95 = None
             steps = {
                 str(step): {
-                    "n": len(errors),
-                    "mae": _round(float(np.mean(errors))),
+                    "n": int(bucket["n"]),
+                    "mae": _round(bucket["sum"] / bucket["n"]),
                 }
-                for step, errors in sorted(self.per_step.items())
-                if errors
+                for step, bucket in sorted(self.per_step.items())
+                if bucket.get("n")
             }
             return {
                 "n": self.n,
@@ -797,12 +799,8 @@ class LiveRunner:
                 else:
                     self._target = series.targets[0]
             self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
-            if self._is_adapter:
-                engine.params["horizon"] = max(
-                    self._horizon, int(engine.params.get("horizon") or 0)
-                )
-                if series.freq:
-                    engine.params["freq"] = series.freq
+            if self._is_adapter and series.freq:
+                engine.params["freq"] = series.freq
             y = series.values(self._target)
             if not np.all(np.isfinite(y)):
                 raise DataError(

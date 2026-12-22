@@ -288,6 +288,40 @@ def test_datetime_columns_are_not_numeric_targets():
     assert isinstance(values.index, pd.DatetimeIndex)
 
 
+def test_wrapper_predicate_and_table_payload_columns(tmp_path: Path):
+    from tfa.data import is_source_wrapper, unwrap_source, wrapper_options
+
+    path = tmp_path / "wrapped.csv"
+    path.write_text("date,y\n2024-01-01,1\n2024-01-02,2\n2024-01-03,3\n", encoding="utf-8")
+    nested = {
+        "source": {"source": str(path), "series": "volume"},
+        "market_candidates": 3,
+        "target": "y",
+    }
+    assert is_source_wrapper(nested)
+    assert wrapper_options(nested) == {"series": "volume", "candidates": 3}
+    assert unwrap_source(nested) == str(path)
+    loaded = load_data(nested)
+    assert loaded.targets == ["y"]
+    assert loaded.n == 3
+    assert not is_source_wrapper({"source": "-", "records": [{"y": 1}]})
+    assert not is_source_wrapper({"source": str(path), "y": [1, 2]})
+    records = load_data({"source": "-", "records": [{"y": 1}, {"y": 2}]})
+    assert records.targets == ["y"]
+    table = load_data({"source": str(path), "y": [1.0, 2.0, 3.0]})
+    assert table.targets == ["y"]
+
+    targets_table = load_data(
+        {"date": ["2024-01-01", "2024-01-02", "2024-01-03"], "target": [1.0, 2.0, 3.0]}
+    )
+    assert targets_table.targets == ["target"]
+    assert targets_table.n == 3
+    source_target = load_data(
+        {"source": "sensor-a", "target": [1.0, 2.0, 3.0], "series": [4.0, 5.0, 6.0]}
+    )
+    assert source_target.n == 3
+
+
 def test_source_key_payloads_and_wrappers(tmp_path: Path):
     payload = load_data({"source": "sensor-a", "y": [1.0, 2.0, 3.0]})
     assert payload.targets == ["y"]

@@ -923,6 +923,41 @@ def test_live_market_saved_target_precedes_leader(runtime):
     assert len(initial["market_items"]) == 3
 
 
+def test_feedback_tracker_per_step_is_bounded():
+    tracker = FeedbackTracker()
+    history = _frame([float(i) for i in range(10)])
+    tracker.initialize(history, "sales")
+    frame = history
+    start = pd.Timestamp("2026-01-01 10:00")
+    for cycle in range(120):
+        future = pd.date_range(start + pd.Timedelta(hours=cycle * 3), periods=3, freq="h")
+        records = [
+            {
+                "value": float(10 + cycle + step),
+                "lower80": 0.0,
+                "upper80": 10000.0,
+                "lower95": 0.0,
+                "upper95": 10000.0,
+            }
+            for step in range(3)
+        ]
+        tracker.register(future, Forecast(mean=np.array([r["value"] for r in records])), records)
+        extension = pd.DataFrame(
+            {"sales": np.array([10.0 + cycle + step for step in range(3)])},
+            index=future,
+        )
+        frame = pd.concat([frame, extension])
+        tracker.score(frame, "sales")
+    assert set(tracker.per_step) == {1, 2, 3}
+    for bucket in tracker.per_step.values():
+        assert isinstance(bucket, dict)
+        assert set(bucket) == {"sum", "n"}
+        assert bucket["n"] == 120
+    metrics = tracker.metrics()
+    assert metrics["n"] == 360
+    assert metrics["per_step"]["1"]["n"] == 120
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

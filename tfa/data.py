@@ -512,15 +512,65 @@ def _download(url: str) -> tuple[bytes, str]:
         raise DataError(f"could not download {url}: {reason}") from exc
 
 
-def _is_source_wrapper(source: Any) -> bool:
+WRAPPER_KEYS = (
+    set(MARKET_OPTION_KEYS)
+    | {f"market_{key}" for key in MARKET_OPTION_KEYS}
+    | {"source", "target", "time_column", "freq", "fill"}
+)
+
+
+def _scalar_option(value: Any) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def is_source_wrapper(source: Any) -> bool:
     if not isinstance(source, dict) or "source" not in source:
         return False
-    if not isinstance(source["source"], (str, Path)):
+    if not set(source).issubset(WRAPPER_KEYS):
         return False
-    if any(key in source for key in ("values", "csv", "data", "records")):
+    inner = source["source"]
+    if not isinstance(inner, (str, Path)) and not is_source_wrapper(inner):
         return False
-    allowed = set(MARKET_OPTION_KEYS) | {"source", "target", "time_column", "freq", "fill"}
-    return set(source).issubset(allowed)
+    return all(key == "source" or _scalar_option(value) for key, value in source.items())
+
+
+def wrapper_options(source: Any) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    current = source
+    depth = 0
+    while is_source_wrapper(current) and depth < 20:
+        for key in MARKET_OPTION_KEYS:
+            alias = f"market_{key}"
+            if key not in options:
+                if key in current and current[key] is not None:
+                    options[key] = current[key]
+                elif alias in current and current[alias] is not None:
+                    options[key] = current[alias]
+        current = current["source"]
+        depth += 1
+    return options
+
+
+def wrapper_fields(source: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    current = source
+    depth = 0
+    while is_source_wrapper(current) and depth < 20:
+        for key, value in current.items():
+            if key != "source" and key not in fields:
+                fields[key] = value
+        current = current["source"]
+        depth += 1
+    return fields
+
+
+def unwrap_source(source: Any) -> Any:
+    current = source
+    depth = 0
+    while is_source_wrapper(current) and depth < 20:
+        current = current["source"]
+        depth += 1
+    return current
 
 
 def _read_source(
@@ -533,12 +583,8 @@ def _read_source(
         return source.copy(), "dataframe", ".csv"
     if isinstance(source, pd.Series):
         return source.to_frame(name=source.name or "value"), "series", ".csv"
-    if _is_source_wrapper(source):
-        inherited = {key: source[key] for key in MARKET_OPTION_KEYS if key in source}
-        for key in MARKET_OPTION_KEYS:
-            alias = f"market_{key}"
-            if alias in source and key not in inherited:
-                inherited[key] = source[alias]
+    if is_source_wrapper(source):
+        inherited = wrapper_options(source)
         options = {**inherited, **(market_options or {})}
         return _read_source(source["source"], delimiter, options)
     if isinstance(source, (list, tuple, dict)):
@@ -945,25 +991,29 @@ def load_data(
         "timeout": market_timeout,
         "retries": market_retries,
     }
-    if _is_source_wrapper(source):
-        for key in MARKET_OPTION_KEYS:
-            alias = f"market_{key}"
+    metadata_source: dict[str, Any] | None = None
+    if is_source_wrapper(source):
+        for key, value in wrapper_options(source).items():
             if market_options.get(key) is None:
-                if key in source and source[key] is not None:
-                    market_options[key] = source[key]
-                elif alias in source and source[alias] is not None:
-                    market_options[key] = source[alias]
+                market_options[key] = value
+        metadata_source = wrapper_fields(source)
+    elif isinstance(source, dict) and any(key in source for key in ("values", "csv")):
+        metadata_source = source
     effective_market_options = {
         key: value for key, value in market_options.items() if value is not None
     }
     frame, label, _suffix = _read_source(source, delimiter, effective_market_options)
     if not isinstance(frame, pd.DataFrame):
         frame = _payload_frame(frame)
-    if isinstance(source, dict):
-        if target is None:
-            target = source.get("target") or None
-        time_column = time_column or source.get("time_column")
-        freq = freq or source.get("freq")
+    if metadata_source is not None:
+        if target is None and isinstance(metadata_source.get("target"), str):
+            target = metadata_source.get("target") or None
+        if (not isinstance(time_column, str) or not time_column) and isinstance(
+            metadata_source.get("time_column"), str
+        ):
+            time_column = metadata_source.get("time_column") or None
+        if (not isinstance(freq, str) or not freq) and isinstance(metadata_source.get("freq"), str):
+            freq = metadata_source.get("freq") or None
     series = _normalize(
         frame,
         time_column=time_column,

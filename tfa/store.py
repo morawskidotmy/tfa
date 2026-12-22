@@ -146,6 +146,52 @@ class ModelStore:
                 return manifest["name"]
         return None
 
+    def find_corrupt(self, ref: str) -> str | None:
+        """Find an existing model whose manifest fails validation."""
+        try:
+            canonical = normalize_ref(ref)
+            target_name, target_tag = split_ref(canonical)
+        except StoreError:
+            canonical = None
+            target_name = target_tag = None
+        ref_text = str(ref).strip().lower()
+        root = self.root.resolve()
+        for path in self.root.rglob("manifest.json"):
+            try:
+                relative = path.parent.resolve().relative_to(root)
+            except ValueError:
+                continue
+            if len(relative.parts) < 2 or any(part.startswith(".") for part in relative.parts):
+                continue
+            name = "/".join(relative.parts[:-1])
+            tag = relative.parts[-1]
+            candidate = f"{name}:{tag}"
+            try:
+                self.read_manifest(candidate)
+                continue
+            except StoreError:
+                pass
+            if (
+                target_name is not None
+                and name.lower() == target_name.lower()
+                and tag.lower() == target_tag.lower()
+            ):
+                return candidate
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raw = None
+            if isinstance(raw, dict):
+                raw_name = raw.get("name")
+                display = raw.get("display")
+                if isinstance(raw_name, str) and raw_name.lower() == (
+                    canonical.lower() if canonical else ref_text
+                ):
+                    return candidate
+                if isinstance(display, str) and display.lower() == ref_text:
+                    return candidate
+        return None
+
     @contextmanager
     def lock(self) -> Iterator[None]:
         with self._mutex:
@@ -281,6 +327,8 @@ class ModelStore:
     def delete(self, ref: str) -> None:
         with self.lock():
             resolved = self.find(ref)
+            if resolved is None:
+                resolved = self.find_corrupt(ref)
             if resolved is None:
                 try:
                     canonical = normalize_ref(ref)
@@ -441,6 +489,9 @@ class ModelStore:
         with self.lock():
             resolved = self.find(ref)
             if resolved is None:
+                corrupt = self.find_corrupt(ref)
+                if corrupt is not None:
+                    self.read_manifest(corrupt)
                 raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
             manifest = self.read_manifest(resolved)
             engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"

@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, catalog, config
+from .data import is_source_wrapper
 from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
 from .models import UnknownModelError
@@ -441,33 +442,23 @@ class TFAHandler(BaseHTTPRequestHandler):
         return models
 
     @staticmethod
-    def _reject_stdin(source: Any) -> Any:
+    def _unwrap_source(source: Any) -> Any:
         current = source
         depth = 0
-        while (
-            isinstance(current, dict)
-            and "source" in current
-            and not any(key in current for key in ("values", "csv", "data"))
-            and depth < 20
-        ):
+        while is_source_wrapper(current) and depth < 20:
             current = current["source"]
             depth += 1
-        if current == "-":
+        return current
+
+    @classmethod
+    def _reject_stdin(cls, source: Any) -> Any:
+        if cls._unwrap_source(source) == "-":
             raise ValueError("stdin source '-' is not supported by the HTTP API")
         return source
 
-    @staticmethod
-    def _validate_source_path(source: Any) -> None:
-        current = source
-        depth = 0
-        while (
-            isinstance(current, dict)
-            and "source" in current
-            and not any(key in current for key in ("values", "csv", "data"))
-            and depth < 20
-        ):
-            current = current["source"]
-            depth += 1
+    @classmethod
+    def _validate_source_path(cls, source: Any) -> None:
+        current = cls._unwrap_source(source)
         if isinstance(current, Path):
             current = str(current)
         if isinstance(current, str) and "\n" not in current and "://" not in current:
@@ -514,11 +505,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             return source
         if isinstance(source, str) and "://" in source:
             return {"source": source, **options}
-        if (
-            isinstance(source, dict)
-            and isinstance(source.get("source"), str)
-            and not any(key in source for key in ("values", "csv", "data"))
-        ):
+        if is_source_wrapper(source):
             return {**source, **options}
         return source
 

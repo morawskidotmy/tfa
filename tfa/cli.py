@@ -174,9 +174,26 @@ def _market_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return {mapping[key]: value for key, value in _market_options(args).items()}
 
 
+def _client_source(source: Any) -> Any:
+    if not isinstance(source, str) or not source or source == "-":
+        return source
+    if (
+        source.startswith(("http://", "https://"))
+        or "\n" in source
+        or source.lstrip().startswith(("{", "["))
+        or markets.is_market_url(source)
+    ):
+        return source
+    path = Path(source).expanduser()
+    if path.exists():
+        return str(path.resolve())
+    return source
+
+
 def _client_data(source: Any, args: argparse.Namespace) -> Any:
     if source is None:
         return None
+    source = _client_source(source)
     wrapped = _market_source(source, args)
     return {"data": wrapped} if wrapped is not source else source
 
@@ -371,7 +388,7 @@ def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
         for event in client.create(
             args.name,
             text,
-            data=args.data,
+            data=_client_source(args.data),
             target=args.target,
             horizon=args.horizon,
             params=params or None,
