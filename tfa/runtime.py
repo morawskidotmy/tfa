@@ -463,9 +463,11 @@ class Runtime:
         if canonical is None:
             return None
         try:
-            target = self.store.read_manifest(canonical).get("target")
+            manifest = self.store.read_manifest(canonical)
         except StoreError:
             return None
+        data = manifest.get("data") or {}
+        target = data.get("target") or manifest.get("target")
         return str(target) if target else None
 
     def _manifest_defaults(self, model: str) -> dict[str, Any]:
@@ -921,9 +923,10 @@ class Runtime:
     ) -> list[str]:
         explicit = bool(target)
         market_meta = (series.meta or {}).get("market", {})
-        if not explicit and market_meta.get("multi_series"):
+        manifest_data = (manifest or {}).get("data") or {}
+        requested = target or manifest_data.get("target") or (manifest or {}).get("target")
+        if not explicit and not requested and market_meta.get("multi_series"):
             return list(series.targets)
-        requested = target or (manifest or {}).get("target")
         if requested in (None, ""):
             return [series.targets[0]]
         if str(requested).lower() == "all":
@@ -979,6 +982,10 @@ class Runtime:
         include_history: bool = True,
         session: Session | None = None,
     ) -> Json:
+        _validate_params(params)
+        _validate_limits(params)
+        if horizon is not None:
+            horizon = _validate_horizon(horizon)
         series = self._load_series(
             data,
             target=target,
@@ -987,10 +994,6 @@ class Runtime:
             freq=freq,
             time_column=time_column,
         )
-        _validate_params(params)
-        _validate_limits(params)
-        if horizon is not None:
-            horizon = _validate_horizon(horizon)
         if target is None:
             payload_target = _payload_target(data)
             if payload_target:
@@ -1114,32 +1117,32 @@ class Runtime:
             result["latest"] = _round(latest)
             result["delta"] = _round(records[-1]["value"] - latest) if records else 0.0
             if save and len(targets) == 1:
+                metadata: Json = {
+                    "params": engine.params,
+                    "horizon": horizon,
+                    "target": column,
+                    "freq": series.freq,
+                    "data": {
+                        "source": _persisted_source(series.source),
+                        "rows": series.n,
+                        "span": series.span,
+                        "freq": series.freq,
+                        "target": column,
+                        "time_column": series.time_col,
+                        "fill": (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+                        or fill
+                        or "interpolate",
+                        "market_options": _market_persist_options(series),
+                    },
+                    "metrics": eval_metrics,
+                }
+                if fit:
+                    metadata["trained_at"] = now_iso()
                 self.store.save_engine(
                     ref,
                     engine,
                     save_state=not is_adapter_here,
-                    metadata={
-                        "params": engine.params,
-                        "horizon": horizon,
-                        "target": column,
-                        "freq": series.freq,
-                        "data": {
-                            "source": _persisted_source(series.source),
-                            "rows": series.n,
-                            "span": series.span,
-                            "freq": series.freq,
-                            "target": column,
-                            "time_column": series.time_col,
-                            "fill": (
-                                series.meta.get("fill") if isinstance(series.meta, dict) else None
-                            )
-                            or fill
-                            or "interpolate",
-                            "market_options": _market_persist_options(series),
-                        },
-                        "metrics": eval_metrics,
-                        "trained_at": now_iso(),
-                    },
+                    metadata=metadata,
                     bump_runs=True,
                 )
                 saved = True
@@ -1191,14 +1194,6 @@ class Runtime:
         from_scratch: bool = True,
         session: Session | None = None,
     ) -> Json:
-        series = self._load_series(
-            data,
-            target=target,
-            model=model,
-            fill=fill,
-            freq=freq,
-            time_column=time_column,
-        )
         _validate_params(params)
         _validate_limits(params)
         if horizon is not None:
@@ -1216,6 +1211,14 @@ class Runtime:
                 raise RuntimeError_("holdout must be a non-negative number")
             if not math.isfinite(float(holdout)) or float(holdout) < 0:
                 raise RuntimeError_("holdout must be a non-negative number")
+        series = self._load_series(
+            data,
+            target=target,
+            model=model,
+            fill=fill,
+            freq=freq,
+            time_column=time_column,
+        )
         if target is None:
             payload_target = _payload_target(data)
             if payload_target:

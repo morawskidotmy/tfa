@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from tfa.cli import main
@@ -210,6 +211,36 @@ def test_manifest_fill_and_time_column_defaults(tmp_path: Path, capsys):
     assert main(["run", "mean", "-d", str(path), "--json"]) == 0
     supplied = _json(capsys)
     assert supplied["values"] == [4.375, 4.375]
+
+
+def test_data_less_run_infers_timestamps_despite_saved_freq(tmp_path: Path, capsys):
+    path = tmp_path / "hourly.csv"
+    stamps = pd.date_range("2024-01-01", periods=30, freq="h")
+    path.write_text(
+        "timestamp,sales\n"
+        + "".join(f"{stamp:%Y-%m-%d %H:%M:%S},{100 + i}\n" for i, stamp in enumerate(stamps)),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "train",
+                "theta",
+                "-d",
+                str(path),
+                "--freq",
+                "D",
+                "--horizon",
+                "2",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert main(["run", "theta", "--json"]) == 0
+    payload = _json(capsys)
+    assert payload["freq"] == "h"
 
 
 def test_manifest_saved_target_and_live_market_flags(tmp_path: Path, monkeypatch, capsys):

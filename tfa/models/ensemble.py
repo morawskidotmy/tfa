@@ -267,6 +267,7 @@ class EnsembleEngine(BaseEngine):
         for key, value in state.items():
             if "::" in key:
                 continue
+            self._validate_state_key(key)
             if key == "fitted":
                 self._fitted = bool(value)
             elif isinstance(value, np.ndarray):

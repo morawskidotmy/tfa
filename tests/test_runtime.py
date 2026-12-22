@@ -675,6 +675,72 @@ def test_retrain_uses_manifest_seasonality(runtime: Runtime, csv_path: Path, mon
     assert seasons and seasons[0] == 12
 
 
+def test_forecast_and_train_validate_before_loading_data(runtime: Runtime, monkeypatch):
+    import tfa.runtime as runtime_module
+
+    calls: list[object] = []
+
+    def fail_load(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("load_data should not be called")
+
+    monkeypatch.setattr(runtime_module, "load_data", fail_load)
+    with pytest.raises(RuntimeError, match="horizon"):
+        runtime.forecast("theta", "anything", horizon=0)
+    with pytest.raises(RuntimeError, match="params"):
+        runtime.forecast("theta", "anything", params=["x"])
+    with pytest.raises(RuntimeError, match="epochs"):
+        runtime.train("theta", "anything", epochs=0)
+    with pytest.raises(RuntimeError, match="holdout"):
+        runtime.train("theta", "anything", holdout=-1)
+    assert calls == []
+
+
+def test_forecast_save_preserves_trained_at_when_not_fitting(
+    runtime: Runtime, csv_path: Path, monkeypatch
+):
+    import tfa.runtime as runtime_module
+
+    runtime.train("theta", csv_path, horizon=2, save=True)
+    before = runtime.store.read_manifest("theta")["trained_at"]
+    monkeypatch.setattr(runtime_module, "now_iso", lambda: "2099-01-01T00:00:00+00:00")
+    runtime.forecast("theta", csv_path, horizon=2, fit=False, save=True, evaluate_=False)
+    assert runtime.store.read_manifest("theta")["trained_at"] == before
+    runtime.forecast("theta", csv_path, horizon=2, fit=True, save=True, evaluate_=False)
+    assert runtime.store.read_manifest("theta")["trained_at"] == "2099-01-01T00:00:00+00:00"
+
+
+def test_multi_series_saved_target_and_untrained_candidates(runtime: Runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+            }
+        },
+    )
+    runtime.train("theta", series, target="Jon Ossoff", horizon=2, save=True)
+    trained = runtime.forecast("theta", series, horizon=2, evaluate_=False)
+    assert trained["target"] == "Jon Ossoff"
+    runtime.store.create("fresh", "naive")
+    untrained = runtime.forecast("fresh", series, horizon=2, evaluate_=False)
+    assert untrained["targets"] == list(frame.columns)
+
+
 def test_dict_payload_target_series_columns_are_data(runtime: Runtime):
     payload = {
         "date": [f"2024-02-{i:02d}" for i in range(1, 13)],

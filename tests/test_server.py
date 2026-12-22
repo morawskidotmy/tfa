@@ -1238,6 +1238,38 @@ def test_tags_survive_corrupt_manifest_json(live_server):
     assert Client(url).tags() == []
 
 
+def test_saved_freq_not_injected_over_timestamps(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "hourly.csv"
+    stamps = pd.date_range("2024-01-01", periods=30, freq="h")
+    path.write_text(
+        "timestamp,sales\n"
+        + "".join(f"{stamp:%Y-%m-%d %H:%M:%S},{100 + i}\n" for i, stamp in enumerate(stamps)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    client.train("theta", str(path), freq="D", horizon=2, save=True)
+    inferred = client.forecast("theta", horizon=2, evaluate=False)
+    assert inferred["freq"] == "h"
+    values_only = client.forecast(
+        "theta", {"values": [1, 2, 3, 4, 5, 6]}, horizon=2, evaluate=False
+    )
+    assert values_only["freq"] == "D"
+
+
+def test_server_tampered_state_returns_400(live_server):
+    _server, store, url = live_server
+    store.create("theta", "naive")
+    manifest = store.path_for("theta") / "manifest.json"
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    raw["state"] = {"params": "x"}
+    manifest.write_text(json.dumps(raw), encoding="utf-8")
+    client = Client(url)
+    with pytest.raises(ClientError) as exc:
+        client.forecast("theta", {"values": [1, 2, 3, 4]}, horizon=2)
+    assert "400" in str(exc.value)
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

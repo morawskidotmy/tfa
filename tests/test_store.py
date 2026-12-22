@@ -225,6 +225,21 @@ def test_manifest_name_mismatch_and_bad_data_metadata(store: ModelStore):
         store.read_manifest("theta")
 
 
+def test_manifest_state_keys_cannot_inject_engine_attributes(
+    store: ModelStore, seasonal_y: np.ndarray
+):
+    engine = build_engine("naive").fit(seasonal_y)
+    store.create("theta", "naive")
+    store.save_engine("theta", engine)
+    manifest_path = store.path_for("theta") / "manifest.json"
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for bad_state in ({"params": "x"}, {"predict": "x"}, {"__class__": "x"}):
+        tampered = dict(raw, state=bad_state)
+        manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(StoreError, match="incompatible"):
+            store.load_engine("theta")
+
+
 def test_corrupt_weights_raise_store_error(store: ModelStore, seasonal_y: np.ndarray):
     engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
     store.create("theta", "theta", engine.params)

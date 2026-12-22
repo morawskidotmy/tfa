@@ -186,8 +186,20 @@ class BaseEngine(ABC):
                 state[key] = str(value)
         return state
 
+    def _validate_state_key(self, key: Any) -> str:
+        if (
+            not isinstance(key, str)
+            or not key.isidentifier()
+            or key == "params"
+            or key.startswith("__")
+            or hasattr(type(self), key)
+        ):
+            raise ValueError(f"invalid engine state key {key!r}")
+        return key
+
     def load_state(self, state: dict[str, Any]) -> BaseEngine:
         for key, value in state.items():
+            self._validate_state_key(key)
             if key == "fitted":
                 self._fitted = bool(value)
             elif isinstance(value, np.ndarray):

@@ -621,10 +621,8 @@ class TFAHandler(BaseHTTPRequestHandler):
                 evaluate_=_bool_alias(body, "evaluate", "evaluate_", True),
                 save=_bool_field(body, "save", False),
                 fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
-                freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
-                time_column=body.get("time_column")
-                if body.get("time_column") is not None
-                else defaults.get("time_column"),
+                freq=body.get("freq"),
+                time_column=body.get("time_column"),
                 include_history=_bool_alias(body, "history", "include_history", True),
                 session=session,
             )
@@ -654,10 +652,8 @@ class TFAHandler(BaseHTTPRequestHandler):
         return self.runtime.inspect_data(
             data,
             target=target,
-            freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
-            time_column=body.get("time_column")
-            if body.get("time_column") is not None
-            else defaults.get("time_column"),
+            freq=body.get("freq"),
+            time_column=body.get("time_column"),
             fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
         )
 
@@ -690,10 +686,8 @@ class TFAHandler(BaseHTTPRequestHandler):
                 epochs=body.get("epochs"),
                 lr=body.get("lr"),
                 fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
-                freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
-                time_column=body.get("time_column")
-                if body.get("time_column") is not None
-                else defaults.get("time_column"),
+                freq=body.get("freq"),
+                time_column=body.get("time_column"),
                 save=_bool_field(body, "save", True),
                 from_scratch=_bool_field(body, "from_scratch", True),
                 session=session,
@@ -730,8 +724,8 @@ class TFAHandler(BaseHTTPRequestHandler):
             epochs=body.get("epochs"),
             lr=body.get("lr"),
             fill=option("fill", defaults.get("fill")),
-            freq=option("freq", defaults.get("freq")),
-            time_column=option("time_column", defaults.get("time_column")),
+            freq=body.get("freq"),
+            time_column=body.get("time_column"),
             save=_bool_field(body, "save", True),
             fit_initial=_bool_field(body, "fit_initial", True),
             emit=body.get("emit", "change"),

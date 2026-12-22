@@ -531,7 +531,7 @@ class LiveRunner:
                 raise
 
         payload_target = _payload_target(source)
-        if target is None and payload_target is not None:
+        if target is None and payload_target is not None and not _is_market_source(source):
             target = payload_target
         series = None
         if target is None:
@@ -878,6 +878,8 @@ class LiveRunner:
                 return max(current, key=current.get) if current else series.targets[0]
 
             explicit_raw = self.options.target
+            if explicit_raw is None:
+                explicit_raw = _payload_target(self.options.source)
             explicit_all = explicit_raw is not None and str(explicit_raw).lower() == "all"
             explicit_target = bool(explicit_raw) and not explicit_all
             requested = ""
@@ -899,7 +901,8 @@ class LiveRunner:
                     raise DataError(f"target {requested!r} not in {list(series.frame.columns)}")
             if not explicit_target:
                 market_series = str(self.options.market_series or "").strip().lower()
-                manifest_target = manifest.get("target")
+                manifest_data = manifest.get("data") or {}
+                manifest_target = manifest_data.get("target") or manifest.get("target")
                 matched = None
                 if manifest_target:
                     first = str(manifest_target).split(",")[0].strip()
