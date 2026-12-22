@@ -461,9 +461,17 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _market_options(body: dict[str, Any], source: Any) -> Any:
         """Fold top-level market_* request fields into the source payload."""
         options = TFAHandler._market_fields(body)
-        if not options or not isinstance(source, str) or "://" not in source:
+        if not options:
             return source
-        return {"source": source, **options}
+        if isinstance(source, str) and "://" in source:
+            return {"source": source, **options}
+        if (
+            isinstance(source, dict)
+            and isinstance(source.get("source"), str)
+            and not any(key in source for key in ("values", "csv", "data"))
+        ):
+            return {**source, **options}
+        return source
 
     def _manifest_source(
         self, model: str, body: dict[str, Any] | None = None

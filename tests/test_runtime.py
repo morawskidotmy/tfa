@@ -570,6 +570,33 @@ def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):
     assert not any("effectively resolved" in warning for warning in result["warnings"])
 
 
+def test_saved_target_hint_fallback_only_for_missing_column(runtime: Runtime, csv_path: Path):
+    runtime.train("theta", csv_path, target="sales", horizon=2, save=True)
+    non_numeric = runtime.store.root.parent / "non_numeric.csv"
+    non_numeric.write_text(
+        "date,sales,orders\n" + "".join(f"2024-02-{i:02d},abc,{100 + i}\n" for i in range(1, 13)),
+        encoding="utf-8",
+    )
+    with pytest.raises(DataError, match="not numeric"):
+        runtime.forecast("theta", str(non_numeric), horizon=2, evaluate_=False)
+
+    empty = runtime.store.root.parent / "empty_target.csv"
+    empty.write_text(
+        "date,sales,orders\n" + "".join(f"2024-02-{i:02d},,{100 + i}\n" for i in range(1, 13)),
+        encoding="utf-8",
+    )
+    with pytest.raises(DataError, match="empty"):
+        runtime.forecast("theta", str(empty), horizon=2, evaluate_=False)
+
+    missing = runtime.store.root.parent / "missing_target.csv"
+    missing.write_text(
+        "date,orders\n" + "".join(f"2024-02-{i:02d},{100 + i}\n" for i in range(1, 13)),
+        encoding="utf-8",
+    )
+    result = runtime.forecast("theta", str(missing), horizon=2, evaluate_=False)
+    assert result["target"] == "orders"
+
+
 def test_unselected_missing_column_does_not_block_target(runtime: Runtime):
     index = pd.date_range("2024-01-01", periods=12, freq="D")
     frame = pd.DataFrame(

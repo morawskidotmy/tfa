@@ -257,10 +257,10 @@ def infer_freq(index: pd.Index) -> str | None:
     return normalize_freq(freq)
 
 
-def _parse_times(series: pd.Series) -> pd.Series | None:
+def _parse_times(series: pd.Series, *, explicit: bool = False) -> pd.Series | None:
     name = str(series.name or "").strip().lower()
     if pd.api.types.is_numeric_dtype(series):
-        if name not in TIME_NAMES:
+        if not explicit and name not in TIME_NAMES:
             return None
         values = pd.to_numeric(series, errors="coerce")
         finite = values.dropna()
@@ -333,9 +333,10 @@ def _pick_target(frame: pd.DataFrame, explicit: str | None) -> list[str]:
         raise DataError(
             "no numeric value column found; pass --target with the column that holds the values"
         )
-    preferred = [c for c in numeric_cols if str(c).strip().lower() in TARGET_HINTS]
-    if preferred:
-        return [preferred[0]]
+    lower_map = {str(c).strip().lower(): c for c in numeric_cols}
+    for hint in TARGET_HINTS:
+        if hint in lower_map:
+            return [lower_map[hint]]
     # Drop obvious row-id columns.
     filtered = []
     for c in numeric_cols:
@@ -636,6 +637,9 @@ def _normalize(
             seen[col] = count + 1
             columns.append(f"{col}.{count}" if count else col)
         frame.columns = columns
+    empty_columns = {
+        str(column).strip().lower() for column in frame.columns if frame[column].isna().all()
+    }
     frame = frame.dropna(axis=1, how="all")
     if frame.empty:
         raise DataError("all columns are empty")
@@ -647,7 +651,7 @@ def _normalize(
         matches = [c for c in frame.columns if str(c).lower() == str(time_column).lower()]
         if matches:
             selected_time = matches[0]
-            time_series = _parse_times(frame[selected_time])
+            time_series = _parse_times(frame[selected_time], explicit=True)
             if time_series is None:
                 raise DataError(f"time column {selected_time!r} is not parseable as timestamps")
             frame = frame.drop(columns=[selected_time])
@@ -686,6 +690,13 @@ def _normalize(
         hinted = attrs.get("target")
         if hinted and hinted in frame.columns:
             target = str(hinted)
+    if target and str(target).lower() != "all":
+        requested = [piece.strip() for piece in str(target).split(",") if piece.strip()]
+        for name in requested:
+            if name.lower() in empty_columns and not any(
+                str(column).lower() == name.lower() for column in frame.columns
+            ):
+                raise DataError(f"target column {name!r} is empty")
     targets = _pick_target(frame, target)
     if not targets:
         raise DataError("no target columns selected")
@@ -929,8 +940,9 @@ def load_data(
     frame, label, _suffix = _read_source(source, delimiter, effective_market_options)
     if not isinstance(frame, pd.DataFrame):
         frame = _payload_frame(frame)
-    if target is None and isinstance(source, dict):
-        target = source.get("target") or None
+    if isinstance(source, dict):
+        if target is None:
+            target = source.get("target") or None
         time_column = time_column or source.get("time_column")
         freq = freq or source.get("freq")
     series = _normalize(

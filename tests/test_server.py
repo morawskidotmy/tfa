@@ -792,6 +792,10 @@ def test_saved_market_model_reload_and_options(live_server, monkeypatch):
     assert calls and calls[-1]["candidates"] == "all"
     assert calls[-1]["outcome"] == "no"
     calls.clear()
+    client.forecast("naive", url_source, horizon=2, evaluate=False)
+    assert calls and calls[-1]["candidates"] == "all"
+    assert calls[-1]["outcome"] == "no"
+    calls.clear()
     client.forecast("naive", horizon=2, evaluate=False, market_series="volume")
     assert calls and calls[-1]["series"] == "volume"
     calls.clear()
@@ -856,6 +860,40 @@ def test_market_series_override_beats_saved_target(live_server, monkeypatch):
     result = client.forecast("naive", horizon=2, evaluate=False, market_series="volume")
     assert result["target"] == "volume"
     assert result["values"] == [2200.0, 2200.0]
+
+
+def test_server_dict_source_merges_market_options(live_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+    calls: list[dict] = []
+
+    def fake_fetch(source, **kwargs):
+        calls.append(dict(kwargs))
+        frame = pd.DataFrame(
+            {
+                "price": np.linspace(0.4, 0.5, 12),
+                "volume": np.linspace(1000, 2200, 12),
+            },
+            index=index,
+        )
+        meta = {"provider": "kalshi", "title": "Test", "series": kwargs.get("series", "price")}
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    _server, _store, url = live_server
+    client = Client(url)
+    source = "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc/kxhighny-24dec31-t71"
+    result = client.forecast(
+        "naive",
+        {"data": {"source": source}, "market_series": "volume"},
+        horizon=2,
+        evaluate=False,
+    )
+    assert calls and calls[-1]["series"] == "volume"
+    assert result["target"] == "volume"
 
 
 def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):

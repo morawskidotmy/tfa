@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from . import catalog, config
+from . import catalog, config, markets
 from .data import DataError, SeriesData, load_data
 from .metrics import clean_metrics, evaluate
 from .modelfile import Modelfile, ModelfileError
@@ -422,6 +422,35 @@ class Runtime:
             return None
         return str(target) if target else None
 
+    def _manifest_market_options(self, model: str) -> dict[str, Any]:
+        canonical = self.store.find(model)
+        if canonical is None:
+            return {}
+        try:
+            manifest = self.store.read_manifest(canonical)
+        except StoreError:
+            return {}
+        data = manifest.get("data") or {}
+        options = data.get("market_options")
+        return dict(options) if isinstance(options, dict) else {}
+
+    def _with_manifest_market_options(self, data: Any, model: str) -> Any:
+        persisted = self._manifest_market_options(model)
+        if not persisted:
+            return data
+        if isinstance(data, str) and markets.is_market_url(data):
+            return {"source": data, **persisted}
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("source"), str)
+            and not any(key in data for key in ("values", "csv", "data"))
+            and markets.is_market_url(data["source"])
+        ):
+            merged = dict(persisted)
+            merged.update({key: value for key, value in data.items() if key != "source"})
+            return {"source": data["source"], **merged}
+        return data
+
     def _load_series(
         self,
         data: Any,
@@ -434,6 +463,7 @@ class Runtime:
     ) -> SeriesData:
         if isinstance(data, SeriesData):
             return data
+        data = self._with_manifest_market_options(data, model)
         payload_target = data.get("target") if isinstance(data, dict) else None
         if target is not None or payload_target is not None or _market_series_requested(data):
             return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
@@ -442,7 +472,8 @@ class Runtime:
             try:
                 return load_data(data, target=hint, fill=fill, freq=freq, time_column=time_column)
             except DataError as exc:
-                if "target column" not in str(exc):
+                message = str(exc)
+                if "target column" not in message or "not found" not in message:
                     raise
         return load_data(data, target=None, fill=fill, freq=freq, time_column=time_column)
 

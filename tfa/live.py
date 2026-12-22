@@ -406,6 +406,7 @@ class LiveRunner:
                     return self._series
             except (OSError, TypeError):
                 pass
+        source = self.runtime._with_manifest_market_options(source, self.options.model)
         target = self.options.target
         if _is_market_source(source):
             # Market frames keep every numeric column; the explicit target is
@@ -430,7 +431,8 @@ class LiveRunner:
                 try:
                     series = load_data(source, target=hint, **load_kwargs)
                 except DataError as exc:
-                    if "target column" not in str(exc):
+                    message = str(exc)
+                    if "target column" not in message or "not found" not in message:
                         raise
         if series is None:
             series = load_data(source, target=target, **load_kwargs)

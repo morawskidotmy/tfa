@@ -239,6 +239,35 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_target_hint_priority_and_explicit_epoch_time_column():
+    ohlc = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=6, freq="D"),
+            "open": np.arange(6.0),
+            "high": np.arange(6.0) + 1,
+            "low": np.arange(6.0) - 1,
+            "close": np.arange(6.0) + 0.5,
+            "volume": np.arange(6.0) * 100,
+        }
+    )
+    series = load_data(ohlc)
+    assert series.targets == ["close"]
+
+    text = "when,v\n" + "".join(f"{1700000000 + i * 3600},{i}\n" for i in range(6))
+    epoch = load_data(text, target="v", time_column="when")
+    assert isinstance(epoch.index, pd.DatetimeIndex)
+    assert epoch.time_col == "when"
+    assert epoch.freq == "h"
+
+    from_dict = load_data(
+        {"csv": text, "time_column": "when", "freq": "h"},
+        target="v",
+    )
+    assert isinstance(from_dict.index, pd.DatetimeIndex)
+    assert from_dict.time_col == "when"
+    assert from_dict.freq == "h"
+
+
 def test_datetime_columns_are_not_numeric_targets():
     frame = pd.DataFrame(
         {
