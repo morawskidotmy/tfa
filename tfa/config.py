@@ -17,7 +17,10 @@ MODEL_SCHEMA_VERSION = 1
 
 def home() -> Path:
     """Root of the local store (``~/.tfa`` by default)."""
-    return Path(os.environ.get("TFA_HOME", "~/.tfa")).expanduser()
+    try:
+        return Path(os.environ.get("TFA_HOME", "~/.tfa")).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise OSError(f"invalid TFA_HOME path: {exc}") from exc
 
 
 def models_dir() -> Path:

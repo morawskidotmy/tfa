@@ -743,6 +743,8 @@ def test_manifest_defaults_applied_on_data_less_forecast(live_server, tmp_path: 
     result = client.forecast("mean", horizon=2, evaluate=False)
     assert result["values"] == [4.375, 4.375]
     assert result["freq"] == "D"
+    supplied = client.forecast("mean", str(path), horizon=2, evaluate=False)
+    assert supplied["values"] == [4.375, 4.375]
     inline = "ds,y\n" + "".join(f"2024-01-{i:02d},{i}\n" for i in range(1, 25))
     client.train("theta", {"csv": inline}, horizon=2, save=True)
     with pytest.raises(ClientError, match="no data supplied"):
@@ -1172,6 +1174,23 @@ def test_create_resolves_data_relative_to_base_dir(live_server, tmp_path: Path):
     )
     assert any(event.get("success") for event in events)
     assert client.show("relbase")["manifest"]["state_file"] == "weights.npz"
+
+    payload = {
+        "name": "relwrap",
+        "modelfile": "FROM theta\nHORIZON 2\n",
+        "data": {"source": "data.csv", "target": "y"},
+        "base_dir": str(tmp_path),
+    }
+    request = urllib.request.Request(
+        url + "/api/create",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        body = response.read().decode("utf-8")
+    assert '"success": true' in body
+    assert client.show("relwrap")["manifest"]["state_file"] == "weights.npz"
 
 
 def test_path_expansion_errors_return_400(live_server):

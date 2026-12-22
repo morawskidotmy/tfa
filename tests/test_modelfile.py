@@ -109,6 +109,13 @@ def test_non_finite_params_rejected():
             parse(f"FROM theta\nPARAM alpha {token}\n")
 
 
+def test_invalid_home_user_paths_are_modelfile_errors():
+    with pytest.raises(ModelfileError, match="invalid TRAIN path"):
+        parse("FROM theta\nTRAIN ~nosuchuser_tfa_xyz/a.csv\n")
+    with pytest.raises(ModelfileError, match="invalid Modelfile path"):
+        parse_file("~nosuchuser_tfa_xyz/recipe.Modelfile")
+
+
 def test_parse_missing_file(tmp_path: Path):
     with pytest.raises(ModelfileError, match="not found"):
         parse_file(tmp_path / "no-such-file")

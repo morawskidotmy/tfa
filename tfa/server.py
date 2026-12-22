@@ -36,7 +36,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, catalog, config
-from .data import is_source_wrapper, unwrap_source
+from .data import is_source_wrapper, resolve_source_path, unwrap_source
 from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
 from .models import UnknownModelError
@@ -382,20 +382,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 data = self._data(body)
                 params = _params_field(body)
                 base_dir = body.get("base_dir")
-                if (
-                    isinstance(data, str)
-                    and data != "-"
-                    and "\n" not in data
-                    and "://" not in data
-                    and not data.lstrip().startswith(("{", "["))
-                ):
-                    try:
-                        path = Path(data).expanduser()
-                        if not path.is_absolute() and base_dir:
-                            path = Path(base_dir).expanduser() / path
-                        data = str(path.resolve())
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        raise ValueError(f"invalid data path: {exc}") from exc
+                data = resolve_source_path(data, base_dir)
                 self._validate_source_path(data, require_exists=True)
                 self._stream(self._create(body, data, params))
             elif path == "/api/delete":

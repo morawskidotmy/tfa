@@ -25,6 +25,7 @@ from .data import (
     SeriesData,
     is_source_wrapper,
     load_data,
+    resolve_source_path,
     unwrap_source,
     wrapper_fields,
     wrapper_options,
@@ -467,6 +468,58 @@ class Runtime:
             return None
         return str(target) if target else None
 
+    def _manifest_defaults(self, model: str) -> dict[str, Any]:
+        canonical = self.store.find(model)
+        if canonical is None:
+            return {}
+        try:
+            manifest = self.store.read_manifest(canonical)
+        except StoreError:
+            return {}
+        data = manifest.get("data") or {}
+        defaults = {
+            "fill": data.get("fill") or manifest.get("fill"),
+            "freq": data.get("freq") or manifest.get("freq"),
+            "time_column": data.get("time_column") or manifest.get("time_column"),
+        }
+        return {key: value for key, value in defaults.items() if value is not None}
+
+    @staticmethod
+    def _input_meta(data: Any, key: str) -> Any:
+        if not isinstance(data, dict):
+            return None
+        value = wrapper_fields(data).get(key)
+        if value is not None:
+            return value
+        if any(name in data for name in ("values", "csv")):
+            return data.get(key)
+        return None
+
+    def _resolve_load_options(
+        self,
+        data: Any,
+        model: str,
+        *,
+        fill: str | None,
+        freq: str | None,
+        time_column: str | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        defaults = self._manifest_defaults(model)
+        if fill is None and self._input_meta(data, "fill") is None:
+            fill = defaults.get("fill")
+        if freq is None and self._input_meta(data, "freq") is None:
+            freq = defaults.get("freq")
+        if (
+            time_column is None
+            and self._input_meta(data, "time_column") is None
+            and not (
+                isinstance(data, dict)
+                and any(key in data for key in ("timestamps", "time", "index"))
+            )
+        ):
+            time_column = defaults.get("time_column")
+        return fill, freq, time_column
+
     def _manifest_market_options(self, model: str) -> dict[str, Any]:
         canonical = self.store.find(model)
         if canonical is None:
@@ -511,20 +564,47 @@ class Runtime:
     ) -> SeriesData:
         if isinstance(data, SeriesData):
             return data
+        defaults = self._manifest_defaults(model)
+        time_column_hint = (
+            time_column is None
+            and self._input_meta(data, "time_column") is None
+            and not (
+                isinstance(data, dict)
+                and any(key in data for key in ("timestamps", "time", "index"))
+            )
+            and defaults.get("time_column") is not None
+        )
+        fill, freq, time_column = self._resolve_load_options(
+            data,
+            model,
+            fill=fill,
+            freq=freq,
+            time_column=time_column,
+        )
+
+        def load_with_retry(**kwargs: Any) -> SeriesData:
+            try:
+                return load_data(data, fill=fill, freq=freq, time_column=time_column, **kwargs)
+            except DataError as exc:
+                message = str(exc)
+                if time_column_hint and "time column" in message and "not found" in message:
+                    return load_data(data, fill=fill, freq=freq, time_column=None, **kwargs)
+                raise
+
         explicit_market_series = _market_series_requested(data)
         data = self._with_manifest_market_options(data, model)
         payload_target = _payload_target(data)
         if target is not None or payload_target is not None or explicit_market_series:
-            return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
+            return load_with_retry(target=target)
         hint = self._manifest_target_hint(model)
         if hint:
             try:
-                return load_data(data, target=hint, fill=fill, freq=freq, time_column=time_column)
+                return load_with_retry(target=hint)
             except DataError as exc:
                 message = str(exc)
                 if "target column" not in message or "not found" not in message:
                     raise
-        return load_data(data, target=None, fill=fill, freq=freq, time_column=time_column)
+        return load_with_retry(target=None)
 
     # ------------------------------------------------------------------
     # Pull / create / show / list / ps
@@ -626,20 +706,7 @@ class Runtime:
         effective_horizon = horizon if horizon is not None else recipe.horizon
         if effective_horizon is not None:
             effective_horizon = _validate_horizon(effective_horizon)
-        effective_data = data
-        if (
-            isinstance(effective_data, str)
-            and effective_data != "-"
-            and "\n" not in effective_data
-            and "://" not in effective_data
-            and not effective_data.lstrip().startswith(("{", "["))
-        ):
-            try:
-                candidate = Path(effective_data).expanduser()
-                if not candidate.is_absolute() and base_dir:
-                    effective_data = str((Path(base_dir).expanduser() / candidate).resolve())
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise DataError(f"invalid data path {effective_data!r}: {exc}") from exc
+        effective_data = resolve_source_path(data, base_dir)
         name = normalize_ref(name)
         with self._name_lock(name):
             return self._create_locked(

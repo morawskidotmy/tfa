@@ -547,7 +547,10 @@ def _data_base() -> str:
 
 
 def _private_key_material(secret: str) -> str:
-    path = Path(secret).expanduser()
+    try:
+        path = Path(secret).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MarketError(f"invalid KALSHI_API_SECRET path: {exc}") from exc
     try:
         if path.is_file():
             return path.read_text(encoding="utf-8")
@@ -1184,7 +1187,7 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
             ("yes_price_dollars", False),
             ("yes_price", True),
             ("price_dollars", False),
-            ("price", None),
+            ("price", True),
             ("last_price_dollars", False),
             ("last_price", True),
         ):

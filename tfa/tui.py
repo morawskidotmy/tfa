@@ -535,15 +535,19 @@ class TFAApp(App):
         except ValueError as exc:
             self._live_log(Text(f"error: {exc}", style="red"))
             return
-        options = LiveOptions(
-            model=model,
-            source=source,
-            target=target,
-            horizon=horizon,
-            interval=max(0.5, interval),
-            retrain=True,
-            save=True,
-        )
+        try:
+            options = LiveOptions(
+                model=model,
+                source=source,
+                target=target,
+                horizon=horizon,
+                interval=max(0.5, interval),
+                retrain=True,
+                save=True,
+            )
+        except (ValueError, RuntimeError, TypeError) as exc:
+            self._live_log(Text(f"error: {exc}", style="red"))
+            return
         if self.live_runner is not None:
             self.live_runner.stop()
             self.live_runner = None

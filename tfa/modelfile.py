@@ -144,10 +144,15 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
             if "://" in value_text:
                 model.train = value_text
             else:
-                path = Path(value_text).expanduser()
-                if not path.is_absolute():
-                    path = (base_dir / path).expanduser()
-                model.train = str(path.resolve())
+                try:
+                    path = Path(value_text).expanduser()
+                    if not path.is_absolute():
+                        path = (Path(base_dir).expanduser() / path).expanduser()
+                    model.train = str(path.resolve())
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ModelfileError(
+                        f"line {number}: invalid {directive} path {value_text!r}: {exc}"
+                    ) from exc
         elif directive == "FILL":
             if value_text not in {"interpolate", "ffill", "drop", "zero", "none"}:
                 raise ModelfileError(
@@ -160,7 +165,12 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
 
 
 def parse_file(path: Path | str) -> Modelfile:
-    path = Path(path).expanduser()
-    if not path.is_file():
-        raise ModelfileError(f"Modelfile not found: {path}")
-    return parse(path.read_text(encoding="utf-8"), base_dir=path.parent)
+    try:
+        path = Path(path).expanduser()
+        if not path.is_file():
+            raise ModelfileError(f"Modelfile not found: {path}")
+        return parse(path.read_text(encoding="utf-8"), base_dir=path.parent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ModelfileError):
+            raise
+        raise ModelfileError(f"invalid Modelfile path {path!r}: {exc}") from exc

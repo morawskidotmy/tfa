@@ -421,7 +421,10 @@ def _payload_frame(payload: Any, _depth: int = 0) -> pd.DataFrame:
                 raise DataError("CSV payload is empty")
             return _read_csv_text(payload["csv"])
         if "records" in payload and isinstance(payload["records"], list):
-            return pd.DataFrame(payload["records"])
+            try:
+                return pd.DataFrame(payload["records"])
+            except (TypeError, ValueError) as exc:
+                raise DataError(f"invalid records payload: {exc}") from exc
         if "data" in payload and "values" not in payload:
             return _payload_frame(payload["data"], _depth + 1)
         if "values" in payload:
@@ -437,7 +440,10 @@ def _payload_frame(payload: Any, _depth: int = 0) -> pd.DataFrame:
                     not isinstance(value, (list, tuple, dict, set, pd.Series, np.ndarray))
                     for value in values.values()
                 )
-                frame = pd.DataFrame([values]) if scalar_dict else pd.DataFrame(values)
+                try:
+                    frame = pd.DataFrame([values]) if scalar_dict else pd.DataFrame(values)
+                except (TypeError, ValueError) as exc:
+                    raise DataError(f"invalid values payload: {exc}") from exc
                 if timestamps is not None:
                     if isinstance(timestamps, (list, tuple, pd.Index, pd.Series, np.ndarray)):
                         stamps = list(timestamps)
@@ -453,7 +459,14 @@ def _payload_frame(payload: Any, _depth: int = 0) -> pd.DataFrame:
                         raise DataError(f"time column {time_name!r} collides with a value column")
                     frame.insert(0, time_name, stamps)
                 return frame
-            frame = pd.DataFrame({target_name: list(values)})
+            try:
+                sequence = list(values)
+            except TypeError as exc:
+                raise DataError("values must be a sequence or object") from exc
+            try:
+                frame = pd.DataFrame({target_name: sequence})
+            except (TypeError, ValueError) as exc:
+                raise DataError(f"invalid values payload: {exc}") from exc
             if timestamps is not None:
                 if isinstance(timestamps, (list, tuple, pd.Index, pd.Series, np.ndarray)):
                     stamps = list(timestamps)
@@ -596,6 +609,40 @@ def unwrap_source(source: Any) -> Any:
         if depth > MAX_SOURCE_WRAPPER_DEPTH:
             raise DataError("data source wrapper nesting is too deep")
     return current
+
+
+def resolve_source_path(source: Any, base_dir: Any) -> Any:
+    """Resolve relative file leaves against ``base_dir`` while preserving wrappers."""
+    if base_dir is None:
+        return source
+
+    def resolve_leaf(value: Any) -> Any:
+        if isinstance(value, Path):
+            value = str(value)
+        if not isinstance(value, str) or not value or value == "-":
+            return value
+        if "\n" in value or "://" in value or value.lstrip().startswith(("{", "[")):
+            return value
+        try:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = Path(base_dir).expanduser() / path
+            return str(path.resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise DataError(f"invalid data path {value!r}: {exc}") from exc
+
+    if isinstance(source, (str, Path)):
+        return resolve_leaf(source)
+    if _wrapper_like(source):
+        leaf = source["source"]
+        if isinstance(leaf, dict):
+            new_leaf = resolve_source_path(leaf, base_dir)
+        else:
+            new_leaf = resolve_leaf(leaf)
+        if new_leaf is leaf:
+            return source
+        return {**source, "source": new_leaf}
+    return source
 
 
 def _expand_path(source: Any) -> Path:

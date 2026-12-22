@@ -462,15 +462,35 @@ class LiveRunner:
             except (OSError, TypeError, RuntimeError, ValueError):
                 pass
         source = self.runtime._with_manifest_market_options(source, self.options.model)
+        manifest_time_column = self.runtime._manifest_defaults(self.options.model).get(
+            "time_column"
+        )
+        load_fill, load_freq, load_time_column = self.runtime._resolve_load_options(
+            source,
+            self.options.model,
+            fill=self.options.fill,
+            freq=self.options.freq,
+            time_column=self.options.time_column,
+        )
+        time_column_hint = (
+            self.options.time_column is None
+            and self.runtime._input_meta(source, "time_column") is None
+            and not (
+                isinstance(source, dict)
+                and any(key in source for key in ("timestamps", "time", "index"))
+            )
+            and manifest_time_column is not None
+            and load_time_column == manifest_time_column
+        )
         target = self.options.target
         if _is_market_source(source):
             # Market frames keep every numeric column; the explicit target is
             # selected after loading (candidate columns for event URLs).
             target = "all"
         load_kwargs = {
-            "fill": self.options.fill,
-            "freq": self.options.freq,
-            "time_column": self.options.time_column,
+            "fill": load_fill,
+            "freq": load_freq,
+            "time_column": load_time_column,
             "market_series": self.options.market_series,
             "market_limit": self.options.market_limit,
             "market_start": self.options.market_start,
@@ -479,18 +499,29 @@ class LiveRunner:
             "market_outcome": self.options.market_outcome,
             "market_candidates": self.options.market_candidates,
         }
+
+        def load_with_retry(target_value: Any) -> SeriesData:
+            try:
+                return load_data(source, target=target_value, **load_kwargs)
+            except DataError as exc:
+                message = str(exc)
+                if time_column_hint and "time column" in message and "not found" in message:
+                    retry = {**load_kwargs, "time_column": None}
+                    return load_data(source, target=target_value, **retry)
+                raise
+
         series = None
         if target is None:
             hint = self.runtime._manifest_target_hint(self.options.model)
             if hint:
                 try:
-                    series = load_data(source, target=hint, **load_kwargs)
+                    series = load_with_retry(hint)
                 except DataError as exc:
                     message = str(exc)
                     if "target column" not in message or "not found" not in message:
                         raise
         if series is None:
-            series = load_data(source, target=target, **load_kwargs)
+            series = load_with_retry(target)
         if stamp is not None:
             self._file_stamp = stamp
         return series

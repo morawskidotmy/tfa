@@ -334,6 +334,13 @@ def test_market_default_fill_is_ffill_and_used_by_resample():
     assert series.frame["price"].iloc[2] == pytest.approx(0.4)
 
 
+def test_malformed_values_payload_raises_data_error():
+    with pytest.raises(DataError, match="invalid values payload"):
+        load_data({"values": {"a": [1, 2], "b": [3]}})
+    with pytest.raises(DataError, match="values must be a sequence"):
+        load_data(values=5)
+
+
 def test_invalid_path_expansion_and_huge_json_int():
     with pytest.raises(DataError, match="invalid data path"):
         load_data("~nosuchuser_tfa_xyz/a.csv")

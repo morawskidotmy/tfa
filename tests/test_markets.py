@@ -1221,6 +1221,24 @@ def test_trades_fallback_respects_requested_window(monkeypatch):
         )
 
 
+def test_history_bare_price_is_cents():
+    frame = markets._history_frame(
+        [
+            {"created_time": "2024-12-01T00:00:00Z", "price": 1},
+            {"created_time": "2024-12-01T01:00:00Z", "price_dollars": "1.00"},
+            {"created_time": "2024-12-01T02:00:00Z", "price": 50},
+        ]
+    )
+    assert frame["price"].tolist() == pytest.approx([0.01, 1.0, 0.5])
+
+
+def test_invalid_kalshi_secret_path_is_market_error(monkeypatch):
+    monkeypatch.setenv("KALSHI_API_KEY", "key-id")
+    monkeypatch.setenv("KALSHI_API_SECRET", "~nosuchuser_tfa_xyz/key.pem")
+    with pytest.raises(markets.MarketError, match="KALSHI_API_SECRET"):
+        markets._kalshi_headers("GET", "/trade-api/v2/markets")
+
+
 def test_price_to_prob_is_field_aware():
     assert markets._price_to_prob(1, cents=True) == pytest.approx(0.01)
     assert markets._price_to_prob(50, cents=True) == pytest.approx(0.5)

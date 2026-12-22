@@ -206,6 +206,10 @@ def test_manifest_fill_and_time_column_defaults(tmp_path: Path, capsys):
     assert main(["run", "mean", "--json"]) == 0
     payload = _json(capsys)
     assert payload["values"] == [4.375, 4.375]
+    capsys.readouterr()
+    assert main(["run", "mean", "-d", str(path), "--json"]) == 0
+    supplied = _json(capsys)
+    assert supplied["values"] == [4.375, 4.375]
 
 
 def test_manifest_saved_target_and_live_market_flags(tmp_path: Path, monkeypatch, capsys):
@@ -396,6 +400,7 @@ def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsy
     recipe.write_text("FROM theta\nTRAIN data.csv\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     assert _client_source("data.csv") == str(data.resolve())
+    assert _client_source("missing.csv") == str((tmp_path / "missing.csv").resolve())
     assert _client_source("https://example.com/x.csv") == "https://example.com/x.csv"
     assert _client_source("date,y\n2024-01-01,1") == "date,y\n2024-01-01,1"
     assert _client_source("-") == "-"
@@ -459,6 +464,14 @@ def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsy
         ("create", str(data.resolve())),
     ]
     assert create_calls == [str(tmp_path.resolve())]
+
+
+def test_unknown_home_user_reports_clean_error(monkeypatch, capsys):
+    monkeypatch.setenv("TFA_HOME", "~nosuchuser_tfa_xyz/.tfa")
+    assert main(["list"]) == 1
+    captured = capsys.readouterr()
+    assert "Error:" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_errors(csv_path: Path, capsys):

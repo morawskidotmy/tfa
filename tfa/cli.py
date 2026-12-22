@@ -963,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 runtime = Runtime()
-            except OSError as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 err_console.print(Text(f"Error: cannot open the model store: {exc}", style="red"))
                 return 1
 

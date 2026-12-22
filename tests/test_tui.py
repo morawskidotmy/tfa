@@ -114,6 +114,16 @@ async def test_tui_invalid_horizon_logs_instead_of_raising(tmp_path: Path, monke
         app._start_live()
         await pilot.pause(0.1)
         assert app.live_runner is None
+        app.query_one("#live-source", Input).value = str(ROOT / "examples" / "airline.csv")
+        app.query_one("#horizon", Input).value = "99999"
+        app._start_live()
+        await pilot.pause(0.1)
+        assert app.live_runner is None
+        app.query_one("#horizon", Input).value = "3"
+        app.query_one("#live-interval", Input).value = "inf"
+        app._start_live()
+        await pilot.pause(0.1)
+        assert app.live_runner is None
 
 
 @pytest.mark.asyncio
