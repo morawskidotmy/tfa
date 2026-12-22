@@ -343,12 +343,16 @@ class Runtime:
     # Model resolution
     # ------------------------------------------------------------------
     def _lookup(self, ref: str) -> catalog.CatalogModel | None:
+        if not isinstance(ref, str):
+            return None
         entry = catalog.resolve(ref)
         if entry is None and ":" in ref:
             entry = catalog.resolve(ref.rsplit(":", 1)[0])
         return entry
 
     def suggestions(self, ref: str) -> list[str]:
+        if not isinstance(ref, str):
+            return []
         universe = [m.id for m in catalog.CATALOG] + list(catalog.ALIASES)
         return difflib.get_close_matches(ref, universe, n=4, cutoff=0.5)
 
@@ -383,17 +387,27 @@ class Runtime:
         except StoreError:
             name = normalize_ref(entry.id)
         merged = {**entry.params, **(params or {})}
-        manifest = self.store.create(
-            name,
-            entry.id,
-            merged,
-            force=force,
-            backend=entry.backend,
-            catalog=entry.id,
-            family=entry.family,
-            display=entry.label,
-            source="catalog",
-        )
+        with self._name_lock(name):
+            existing = self.store.find(ref) or self.store.find(name)
+            if existing is not None and not force:
+                return self.store.read_manifest(existing), False
+            try:
+                manifest = self.store.create(
+                    name,
+                    entry.id,
+                    merged,
+                    force=force,
+                    backend=entry.backend,
+                    catalog=entry.id,
+                    family=entry.family,
+                    display=entry.label,
+                    source="catalog",
+                )
+            except ModelExists:
+                existing = self.store.find(ref) or self.store.find(name)
+                if existing is not None and not force:
+                    return self.store.read_manifest(existing), False
+                raise
         return manifest, True
 
     def load_model(
@@ -492,18 +506,27 @@ class Runtime:
             name = normalize_ref(ref)
         except StoreError:
             name = normalize_ref(entry.id)
+        with self._name_lock(name):
+            existing = self.store.find(ref) or self.store.find(name)
+            if existing is not None and not force:
+                already = existing
+            else:
+                already = None
+                self.store.create(
+                    name,
+                    entry.id,
+                    entry.params,
+                    force=force,
+                    backend=entry.backend,
+                    catalog=entry.id,
+                    family=entry.family,
+                    display=entry.label,
+                    source="catalog",
+                )
+        if already is not None:
+            yield {"status": "already present", "model": already, "success": True}
+            return
         yield {"status": "pulling manifest", "model": name, "digest": entry.id}
-        self.store.create(
-            name,
-            entry.id,
-            entry.params,
-            force=force,
-            backend=entry.backend,
-            catalog=entry.id,
-            family=entry.family,
-            display=entry.label,
-            source="catalog",
-        )
         if entry.backend == "builtin":
             yield {"status": "success", "model": name, "engine": entry.id, "success": True}
             return
@@ -694,7 +717,10 @@ class Runtime:
             info["engine"] = {"error": str(exc)}
         modelfile = self.store.path_for(manifest["name"]) / "Modelfile"
         if modelfile.is_file():
-            info["modelfile"] = modelfile.read_text(encoding="utf-8")
+            try:
+                info["modelfile"] = modelfile.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                info["modelfile_error"] = str(exc)
         return info
 
     def list(self) -> list[Json]:

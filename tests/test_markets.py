@@ -1120,6 +1120,16 @@ def test_close_price_accepts_zero_probability():
     assert frame["price"].iloc[0] == 0.0
 
 
+def test_price_to_prob_is_field_aware():
+    assert markets._price_to_prob(1, cents=True) == pytest.approx(0.01)
+    assert markets._price_to_prob(50, cents=True) == pytest.approx(0.5)
+    assert markets._price_to_prob("1.00", cents=False) == pytest.approx(1.0)
+    assert markets._market_probability({"last_price": 1}) == pytest.approx(0.01)
+    assert markets._market_probability({"last_price_dollars": "1.00"}) == pytest.approx(1.0)
+    frame = markets._history_frame([{"created_time": "2024-12-01T00:00:00Z", "yes_price": 1}])
+    assert frame["price"].iloc[0] == pytest.approx(0.01)
+
+
 def test_market_numeric_helpers_handle_edge_values():
     assert markets._num("inf") is None
     assert markets._num("-Infinity") is None

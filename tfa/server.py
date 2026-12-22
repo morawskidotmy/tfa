@@ -328,12 +328,16 @@ class TFAHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._body()
-            name = body.get("name") or body.get("model")
-            if not name:
-                raise ValueError("name is required")
+            name = self._required(body, "name", "model")
             self._json({"status": "deleted", "model": self.runtime.delete(name)})
         except PayloadTooLarge as exc:
             self._error(str(exc), 413)
+        except (UnknownModelError, ModelNotFound) as exc:
+            self._error(str(exc), 404)
+        except KeyError as exc:
+            self._error(f"missing field: {exc}", 400)
+        except (StoreError, ValueError, TypeError) as exc:
+            self._error(str(exc), 400)
         except TimeoutError:
             self._error("request timed out", 408)
         except Exception as exc:  # noqa: BLE001
@@ -588,6 +592,8 @@ class TFAHandler(BaseHTTPRequestHandler):
             model = body.get("model") or body.get("name")
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
+            if not isinstance(model, str):
+                raise ValueError("model must be a string")
             data, defaults = self._manifest_source(model, body)
         if body.get("target") is not None:
             target = body.get("target")

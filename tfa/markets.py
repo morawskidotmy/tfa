@@ -751,11 +751,11 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _price_to_prob(value: Any) -> float | None:
+def _price_to_prob(value: Any, *, cents: bool | None = None) -> float | None:
     number = _num(value)
     if number is None:
         return None
-    if number > 1.0:
+    if cents is True or cents is None and number > 1.0:
         number /= 100.0
     return min(1.0, max(0.0, number))
 
@@ -1179,15 +1179,20 @@ def _history_frame(history: list[Any]) -> pd.DataFrame:
         )
         if stamp is None:
             continue
-        price = _price_to_prob(
-            trade.get("yes_price_dollars")
-            if trade.get("yes_price_dollars") is not None
-            else trade.get("yes_price")
-            if trade.get("yes_price") is not None
-            else trade.get("price")
-            if trade.get("price") is not None
-            else trade.get("last_price")
-        )
+        price = None
+        for key, cents in (
+            ("yes_price_dollars", False),
+            ("yes_price", True),
+            ("price_dollars", False),
+            ("price", None),
+            ("last_price_dollars", False),
+            ("last_price", True),
+        ):
+            if trade.get(key) is None:
+                continue
+            price = _price_to_prob(trade.get(key), cents=cents)
+            if price is not None:
+                break
         if price is None:
             continue
         volume = _first_num(trade.get("count"), trade.get("count_fp"), trade.get("volume"))
@@ -1299,10 +1304,14 @@ def _fetch_kalshi(
 def _market_probability(market: dict[str, Any]) -> float | None:
     """Best current YES probability exposed by the market summary."""
     for key in ("last_price_dollars", "last_price", "yes_bid_dollars", "yes_bid"):
-        value = _price_to_prob(market.get(key))
+        cents = not key.endswith("_dollars")
+        value = _price_to_prob(market.get(key), cents=cents)
         if value is not None:
             if key in {"yes_bid_dollars", "yes_bid"}:
-                ask = _price_to_prob(market.get("yes_ask_dollars") or market.get("yes_ask"))
+                if market.get("yes_ask_dollars") is not None:
+                    ask = _price_to_prob(market.get("yes_ask_dollars"), cents=False)
+                else:
+                    ask = _price_to_prob(market.get("yes_ask"), cents=True)
                 if ask is not None:
                     return (value + ask) / 2.0
             return value

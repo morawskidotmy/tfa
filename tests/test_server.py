@@ -915,6 +915,35 @@ def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):
     assert "2026-01-05" in str(stamped["forecast"][0]["timestamp"])
 
 
+def test_delete_error_statuses(live_server):
+    _server, store, url = live_server
+    store.create("keep", "naive")
+    for payload, code in (
+        ({"name": "missing"}, 404),
+        ({"name": ["keep"]}, 400),
+        ({}, 400),
+    ):
+        request = urllib.request.Request(
+            url + "/api/delete",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="DELETE",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == code
+    assert store.exists("keep")
+
+
+def test_show_survives_invalid_modelfile_bytes(live_server):
+    _server, store, url = live_server
+    store.create("keep", "naive")
+    (store.path_for("keep") / "Modelfile").write_bytes(b"\xff\xfe")
+    info = Client(url).show("keep")
+    assert info["manifest"]["name"] == "keep:latest"
+    assert "modelfile" in info
+
+
 def test_delete_unknown_endpoint_does_not_delete(live_server):
     _server, store, url = live_server
     store.create("keep", "naive")
@@ -937,6 +966,7 @@ def test_non_string_model_names_rejected(live_server):
         ("/api/show", {"name": 123}),
         ("/api/show", {"name": ["theta"]}),
         ("/api/forecast", {"model": {"x": 1}, "values": [1, 2, 3]}),
+        ("/api/inspect", {"model": ["theta"]}),
     ):
         request = urllib.request.Request(
             url + endpoint,

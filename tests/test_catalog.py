@@ -68,6 +68,9 @@ def test_aliases_and_display_names_resolve():
     assert catalog.resolve("chronos").id == "chronos-3-large"
     assert catalog.resolve("toto").id == "toto-open-base-1.0"
     assert catalog.resolve("nope") is None
+    assert catalog.resolve(["theta"]) is None
+    assert catalog.resolve({"x": 1}) is None
+    assert catalog.resolve(123) is None
     with pytest.raises(KeyError):
         catalog.get("definitely-not-a-real-model")
 

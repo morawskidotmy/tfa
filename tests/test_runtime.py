@@ -715,6 +715,59 @@ def test_forecast_adapter_backend_error(runtime: Runtime, csv_path: Path):
     assert all(np.isfinite(value) for value in result["values"])
 
 
+def test_concurrent_auto_pull_resolve_and_pull(runtime: Runtime):
+    import threading
+
+    results: list[tuple[str, bool]] = []
+    errors: list[Exception] = []
+
+    def resolve_worker():
+        try:
+            manifest, pulled = runtime.resolve("theta")
+            results.append((manifest["name"], pulled))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=resolve_worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert not errors
+    assert len(results) == 4
+    assert all(name == "theta:latest" for name, _ in results)
+
+    runtime.store.delete("theta")
+    pull_errors: list[Exception] = []
+
+    def pull_worker():
+        try:
+            list(runtime.pull("theta"))
+        except Exception as exc:  # noqa: BLE001
+            pull_errors.append(exc)
+
+    threads = [threading.Thread(target=pull_worker) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert not pull_errors
+    assert runtime.store.exists("theta")
+
+
+def test_non_string_resolve_and_corrupt_modelfile_show(runtime: Runtime, csv_path: Path):
+    with pytest.raises(UnknownModelError):
+        runtime.resolve(123)
+    with pytest.raises(UnknownModelError):
+        runtime.resolve(["theta"])
+    runtime.train("theta", csv_path, horizon=2, save=True)
+    (runtime.store.path_for("theta") / "Modelfile").write_bytes(b"\xff\xfe")
+    info = runtime.show("theta")
+    assert info["manifest"]["name"] == "theta:latest"
+    assert info["engine"]["name"] == "theta"
+    assert "modelfile" in info
+
+
 def test_resolve_without_auto_pull(runtime: Runtime):
     with pytest.raises(ModelNotFound):
         runtime.resolve("theta", auto_pull=False)

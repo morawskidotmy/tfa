@@ -118,6 +118,10 @@ class ModelStore:
         except StoreError:
             return None
         if self.exists(canonical):
+            try:
+                self.read_manifest(canonical)
+            except StoreError:
+                return None
             return canonical
         name, tag = split_ref(canonical)
         for manifest in self.list():
@@ -149,12 +153,21 @@ class ModelStore:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if not isinstance(data, dict) or "name" not in data:
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("name"), str)
+                or not data["name"].strip()
+            ):
                 continue
             data["_path"] = str(path.parent)
             data["size"] = self._dir_size(path.parent)
             manifests.append(data)
-        manifests.sort(key=lambda item: item.get("modified_at", ""), reverse=True)
+        manifests.sort(
+            key=lambda item: (
+                item.get("modified_at") if isinstance(item.get("modified_at"), str) else ""
+            ),
+            reverse=True,
+        )
         return manifests
 
     def read_manifest(self, ref: str) -> dict[str, Any]:
@@ -167,6 +180,10 @@ class ModelStore:
             raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise StoreError(f"corrupt manifest for {ref}: expected a JSON object")
+        if "name" in manifest and (
+            not isinstance(manifest["name"], str) or not manifest["name"].strip()
+        ):
+            raise StoreError(f"corrupt manifest for {ref}: invalid name")
         manifest.setdefault("name", normalize_ref(ref))
         manifest["_path"] = str(path.parent)
         manifest["size"] = self._dir_size(path.parent)
