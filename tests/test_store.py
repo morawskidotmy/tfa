@@ -134,6 +134,22 @@ def test_corrupt_manifest(store: ModelStore):
     assert store.list() == []
     with pytest.raises(StoreError, match="corrupt"):
         store.read_manifest("broken")
+    (path / "manifest.json").write_bytes(b"\xff\xfe\x00")
+    assert store.list() == []
+    with pytest.raises(StoreError, match="corrupt"):
+        store.read_manifest("broken")
+    (path / "manifest.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(StoreError, match="corrupt"):
+        store.read_manifest("broken")
+
+
+def test_corrupt_weights_raise_store_error(store: ModelStore, seasonal_y: np.ndarray):
+    engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    store.create("theta", "theta", engine.params)
+    manifest = store.save_engine("theta", engine)
+    (store.path_for("theta") / manifest["state_rev"]).write_bytes(b"")
+    with pytest.raises(StoreError, match="could not read weights"):
+        store.load_engine("theta")
 
 
 def test_missing_weights_and_unsafe_state_file_rejected(store: ModelStore, seasonal_y: np.ndarray):

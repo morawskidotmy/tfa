@@ -931,6 +931,25 @@ def test_delete_unknown_endpoint_does_not_delete(live_server):
     assert Client(url).delete("keep")["model"] == "keep:latest"
 
 
+def test_non_string_model_names_rejected(live_server):
+    _server, _store, url = live_server
+    for endpoint, payload in (
+        ("/api/show", {"name": 123}),
+        ("/api/show", {"name": ["theta"]}),
+        ("/api/forecast", {"model": {"x": 1}, "values": [1, 2, 3]}),
+    ):
+        request = urllib.request.Request(
+            url + endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400
+        assert "error" in json.loads(exc.value.read().decode("utf-8"))
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

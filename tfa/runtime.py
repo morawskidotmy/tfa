@@ -463,9 +463,10 @@ class Runtime:
     ) -> SeriesData:
         if isinstance(data, SeriesData):
             return data
+        explicit_market_series = _market_series_requested(data)
         data = self._with_manifest_market_options(data, model)
         payload_target = data.get("target") if isinstance(data, dict) else None
-        if target is not None or payload_target is not None or _market_series_requested(data):
+        if target is not None or payload_target is not None or explicit_market_series:
             return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         hint = self._manifest_target_hint(model)
         if hint:
@@ -818,6 +819,10 @@ class Runtime:
         _validate_limits(params)
         if horizon is not None:
             horizon = _validate_horizon(horizon)
+        if target is None and isinstance(data, dict):
+            payload_target = data.get("target")
+            if payload_target not in (None, ""):
+                target = str(payload_target)
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
@@ -1032,6 +1037,10 @@ class Runtime:
                 raise RuntimeError_("holdout must be a non-negative number")
             if not math.isfinite(float(holdout)) or float(holdout) < 0:
                 raise RuntimeError_("holdout must be a non-negative number")
+        if target is None and isinstance(data, dict):
+            payload_target = data.get("target")
+            if payload_target not in (None, ""):
+                target = str(payload_target)
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]

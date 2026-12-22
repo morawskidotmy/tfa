@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -146,7 +147,7 @@ class ModelStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if not isinstance(data, dict) or "name" not in data:
                 continue
@@ -162,8 +163,10 @@ class ModelStore:
             raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise StoreError(f"corrupt manifest for {ref}: expected a JSON object")
         manifest.setdefault("name", normalize_ref(ref))
         manifest["_path"] = str(path.parent)
         manifest["size"] = self._dir_size(path.parent)
@@ -443,7 +446,7 @@ class ModelStore:
                     with np.load(active_weights, allow_pickle=False) as data:
                         for key in data.files:
                             state[key] = data[key]
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
                     raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
             if state:
                 try:

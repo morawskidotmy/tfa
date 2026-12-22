@@ -44,6 +44,13 @@ def test_parse_full_modelfile(tmp_path: Path):
     assert model.fill == "interpolate"
 
 
+def test_param_values_containing_equals():
+    model = parse('FROM theta\nPARAM url "https://x?a=b"\nPARAM key a=b\nPARAM alpha=0.5\n')
+    assert model.params["url"] == "https://x?a=b"
+    assert model.params["key"] == "a=b"
+    assert model.params["alpha"] == 0.5
+
+
 def test_quoted_directives_are_unquoted():
     model = parse('FROM "theta"\nTARGET "sales"\nFREQ "h"\nFILL "ffill"\n')
     assert model.base == "theta"

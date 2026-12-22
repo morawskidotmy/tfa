@@ -1210,7 +1210,7 @@ def _normalize(name: str) -> str:
 @lru_cache(maxsize=512)
 def resolve(name: str) -> CatalogModel | None:
     """Resolve a user supplied model name to a catalog entry (or ``None``)."""
-    if not name:
+    if not isinstance(name, str) or not name:
         return None
     key = _normalize(name)
     if key in BY_ID:

@@ -151,7 +151,12 @@ def _plot_series(
     """
     history = history or {}
     stamps = [value for value in (history.get("timestamps") or [])]
-    values = [float(value) for value in (history.get("values") or [])]
+    values: list[float] = []
+    for value in history.get("values") or []:
+        try:
+            values.append(float(value))
+        except (TypeError, ValueError):
+            values.append(float("nan"))
     hist: list[tuple[Any, float]] = []
     for index, (stamp, value) in enumerate(zip(stamps, values, strict=False)):
         if not np.isfinite(value):

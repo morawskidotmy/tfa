@@ -116,6 +116,23 @@ def test_print_forecast_with_line_chart():
     assert "history" in combined and "forecast" in combined
 
 
+def test_line_chart_tolerates_null_history_values():
+    from tfa.render import line_chart
+
+    rendered = line_chart(
+        {
+            "timestamps": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+            "values": [1.0, None, 3.0, "bad"],
+        },
+        [{"timestamp": "2026-01-05", "value": 4.0}],
+        width=60,
+        height=12,
+        title="nulls",
+    )
+    assert rendered
+    assert "nulls" in rendered
+
+
 def test_line_chart_has_readable_time_axis():
     from tfa.render import line_chart
 

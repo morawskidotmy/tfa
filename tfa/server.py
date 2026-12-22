@@ -402,8 +402,12 @@ class TFAHandler(BaseHTTPRequestHandler):
     @staticmethod
     def _required(body: dict[str, Any], *keys: str) -> Any:
         for key in keys:
-            if body.get(key) not in (None, ""):
-                return body[key]
+            value = body.get(key)
+            if value in (None, ""):
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            return value
         raise KeyError(" or ".join(keys))
 
     def _tags(self) -> list[dict[str, Any]]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -114,8 +115,9 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
             model.base = value_text
             seen_from = True
         elif directive in {"PARAM", "PARAMETER"}:
-            if "=" in rest:
-                key, _, value = rest.partition("=")
+            pair = re.match(r"^([^\s=]+)\s*=\s*(.*)$", rest)
+            if pair:
+                key, value = pair.group(1), pair.group(2)
             else:
                 chunks = rest.split(None, 1)
                 if len(chunks) < 2:

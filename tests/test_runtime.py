@@ -493,6 +493,48 @@ def test_saved_target_used_when_data_is_supplied(runtime: Runtime, tmp_path: Pat
     assert result["target"] == "sales"
 
 
+def test_persisted_market_series_does_not_bypass_saved_target(runtime: Runtime, monkeypatch):
+    from types import SimpleNamespace
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+
+    def fake_fetch(source, **kwargs):
+        frame = pd.DataFrame(
+            {
+                "price": np.linspace(0.4, 0.5, 12),
+                "volume": np.linspace(1000, 2200, 12),
+            },
+            index=index,
+        )
+        meta = {"provider": "kalshi", "title": "Test", "series": kwargs.get("series", "price")}
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    source = "https://kalshi.com/markets/kxhighny/highest-temperature-in-nyc/kxhighny-24dec31-t71"
+    runtime.train("theta", source, target="volume", horizon=2, save=True)
+    result = runtime.forecast("theta", source, horizon=2, evaluate_=False)
+    assert result["target"] == "volume"
+    assert all(value > 2000.0 for value in result["values"])
+
+
+def test_dict_payload_multi_and_all_targets(runtime: Runtime):
+    payload = {
+        "values": {
+            "sales": [100, 101, 102, 103, 104, 105, 106, 107],
+            "orders": [10, 12, 14, 16, 18, 20, 22, 24],
+        },
+        "timestamps": [f"2024-02-{i:02d}" for i in range(1, 9)],
+        "target": "sales,orders",
+    }
+    result = runtime.forecast("theta", payload, horizon=2, evaluate_=False)
+    assert result["targets"] == ["sales", "orders"]
+    all_payload = {**payload, "target": "all"}
+    all_result = runtime.forecast("theta", all_payload, horizon=2, evaluate_=False)
+    assert all_result["targets"] == ["sales", "orders"]
+
+
 def test_dict_payload_target_overrides_saved_manifest_target(runtime: Runtime, tmp_path: Path):
     path = tmp_path / "multi.csv"
     path.write_text(
