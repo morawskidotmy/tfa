@@ -517,28 +517,44 @@ WRAPPER_KEYS = (
     | {f"market_{key}" for key in MARKET_OPTION_KEYS}
     | {"source", "target", "time_column", "freq", "fill"}
 )
+MAX_SOURCE_WRAPPER_DEPTH = 20
 
 
 def _scalar_option(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, float, bool))
 
 
-def is_source_wrapper(source: Any) -> bool:
+def _wrapper_like(source: Any) -> bool:
     if not isinstance(source, dict) or "source" not in source:
         return False
     if not set(source).issubset(WRAPPER_KEYS):
         return False
-    inner = source["source"]
-    if not isinstance(inner, (str, Path)) and not is_source_wrapper(inner):
+    if not isinstance(source["source"], (str, Path, dict)):
         return False
     return all(key == "source" or _scalar_option(value) for key, value in source.items())
+
+
+def is_source_wrapper(source: Any) -> bool:
+    current = source
+    depth = 0
+    while _wrapper_like(current):
+        inner = current["source"]
+        if isinstance(inner, (str, Path)):
+            return True
+        current = inner
+        depth += 1
+        if depth > MAX_SOURCE_WRAPPER_DEPTH:
+            return False
+    return False
 
 
 def wrapper_options(source: Any) -> dict[str, Any]:
     options: dict[str, Any] = {}
     current = source
     depth = 0
-    while is_source_wrapper(current) and depth < 20:
+    while _wrapper_like(current):
+        if depth > MAX_SOURCE_WRAPPER_DEPTH:
+            raise DataError("data source wrapper nesting is too deep")
         for key in MARKET_OPTION_KEYS:
             alias = f"market_{key}"
             if key not in options:
@@ -555,7 +571,9 @@ def wrapper_fields(source: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     current = source
     depth = 0
-    while is_source_wrapper(current) and depth < 20:
+    while _wrapper_like(current):
+        if depth > MAX_SOURCE_WRAPPER_DEPTH:
+            raise DataError("data source wrapper nesting is too deep")
         for key, value in current.items():
             if key != "source" and key not in fields:
                 fields[key] = value
@@ -567,9 +585,11 @@ def wrapper_fields(source: Any) -> dict[str, Any]:
 def unwrap_source(source: Any) -> Any:
     current = source
     depth = 0
-    while is_source_wrapper(current) and depth < 20:
+    while _wrapper_like(current):
         current = current["source"]
         depth += 1
+        if depth > MAX_SOURCE_WRAPPER_DEPTH:
+            raise DataError("data source wrapper nesting is too deep")
     return current
 
 
@@ -583,10 +603,11 @@ def _read_source(
         return source.copy(), "dataframe", ".csv"
     if isinstance(source, pd.Series):
         return source.to_frame(name=source.name or "value"), "series", ".csv"
-    if is_source_wrapper(source):
+    if _wrapper_like(source):
+        leaf = unwrap_source(source)
         inherited = wrapper_options(source)
         options = {**inherited, **(market_options or {})}
-        return _read_source(source["source"], delimiter, options)
+        return _read_source(leaf, delimiter, options)
     if isinstance(source, (list, tuple, dict)):
         return _payload_frame(source), "inline", ".json"
     if isinstance(source, Path):
@@ -890,6 +911,7 @@ def _normalize(
         "time_column": time_col,
         "freq": normalized,
         "source_type": source_type,
+        "fill": fill,
     }
     if market_meta:
         meta["market"] = market_meta
@@ -938,7 +960,7 @@ def load_data(
     target: str | None = None,
     time_column: str | None = None,
     freq: str | None = None,
-    fill: str = "interpolate",
+    fill: str | None = None,
     resample: bool = False,
     delimiter: str | None = None,
     market_series: str | None = None,
@@ -977,7 +999,7 @@ def load_data(
         target = target
     if source is None:
         raise DataError("no data source supplied")
-    if fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
+    if fill is not None and fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
         raise DataError("fill must be one of: interpolate, ffill, drop, zero, none")
 
     market_options = {
@@ -992,7 +1014,7 @@ def load_data(
         "retries": market_retries,
     }
     metadata_source: dict[str, Any] | None = None
-    if is_source_wrapper(source):
+    if _wrapper_like(source):
         for key, value in wrapper_options(source).items():
             if market_options.get(key) is None:
                 market_options[key] = value
@@ -1014,6 +1036,12 @@ def load_data(
             time_column = metadata_source.get("time_column") or None
         if (not isinstance(freq, str) or not freq) and isinstance(metadata_source.get("freq"), str):
             freq = metadata_source.get("freq") or None
+        if fill is None and isinstance(metadata_source.get("fill"), str):
+            fill = metadata_source.get("fill")
+    if fill is None:
+        fill = "interpolate"
+    if fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
+        raise DataError("fill must be one of: interpolate, ffill, drop, zero, none")
     series = _normalize(
         frame,
         time_column=time_column,

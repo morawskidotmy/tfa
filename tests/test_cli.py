@@ -367,6 +367,14 @@ def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsy
             yield {"status": "success", "model": name, "success": True}
 
     monkeypatch.setattr("tfa.cli.Client", FakeClient)
+    create_calls: list[object] = []
+
+    class CaptureClient(FakeClient):
+        def create(self, name, modelfile, **kwargs):
+            create_calls.append(kwargs.get("base_dir"))
+            yield from super().create(name, modelfile, **kwargs)
+
+    monkeypatch.setattr("tfa.cli.Client", CaptureClient)
     assert main(["-H", "http://daemon", "run", "theta", "-d", "data.csv", "--json"]) == 0
     capsys.readouterr()
     assert main(["-H", "http://daemon", "data", "data.csv", "--json"]) == 0
@@ -394,6 +402,7 @@ def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsy
         ("inspect", str(data.resolve())),
         ("create", str(data.resolve())),
     ]
+    assert create_calls == [str(tmp_path.resolve())]
 
 
 def test_errors(csv_path: Path, capsys):

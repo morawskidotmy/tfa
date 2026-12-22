@@ -140,6 +140,18 @@ def _market_series_requested(data: Any) -> bool:
     return is_source_wrapper(data) and "series" in wrapper_options(data)
 
 
+def _payload_target(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    target = data.get("target")
+    if isinstance(target, str) and target:
+        return target
+    target = wrapper_fields(data).get("target")
+    if isinstance(target, str) and target:
+        return target
+    return None
+
+
 def _canonical_targets(series: SeriesData, target: str | None) -> str | None:
     if target is None:
         return None
@@ -474,9 +486,15 @@ class Runtime:
         if is_source_wrapper(data):
             leaf = unwrap_source(data)
             if isinstance(leaf, str) and markets.is_market_url(leaf):
-                merged = dict(persisted)
-                merged.update(wrapper_fields(data))
-                return {"source": leaf, **merged}
+                options = dict(persisted)
+                options.update(wrapper_options(data))
+                fields = wrapper_fields(data)
+                meta = {
+                    key: fields[key]
+                    for key in ("target", "time_column", "freq", "fill")
+                    if key in fields
+                }
+                return {"source": leaf, **options, **meta}
         return data
 
     def _load_series(
@@ -485,7 +503,7 @@ class Runtime:
         *,
         target: str | None,
         model: str,
-        fill: str,
+        fill: str | None,
         freq: str | None,
         time_column: str | None,
     ) -> SeriesData:
@@ -493,11 +511,7 @@ class Runtime:
             return data
         explicit_market_series = _market_series_requested(data)
         data = self._with_manifest_market_options(data, model)
-        payload_target = (
-            data.get("target")
-            if isinstance(data, dict) and isinstance(data.get("target"), str)
-            else None
-        )
+        payload_target = _payload_target(data)
         if target is not None or payload_target is not None or explicit_market_series:
             return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         hint = self._manifest_target_hint(model)
@@ -610,6 +624,17 @@ class Runtime:
         effective_horizon = horizon if horizon is not None else recipe.horizon
         if effective_horizon is not None:
             effective_horizon = _validate_horizon(effective_horizon)
+        effective_data = data
+        if (
+            isinstance(effective_data, str)
+            and effective_data != "-"
+            and "\n" not in effective_data
+            and "://" not in effective_data
+            and not effective_data.lstrip().startswith(("{", "["))
+        ):
+            candidate = Path(effective_data).expanduser()
+            if not candidate.is_absolute() and base_dir:
+                effective_data = str((Path(base_dir).expanduser() / candidate).resolve())
         name = normalize_ref(name)
         with self._name_lock(name):
             return self._create_locked(
@@ -617,7 +642,7 @@ class Runtime:
                 entry,
                 merged,
                 recipe,
-                data=data,
+                data=effective_data,
                 target=effective_target,
                 horizon=effective_horizon,
                 force=force,
@@ -700,7 +725,7 @@ class Runtime:
                     target=target,
                     horizon=horizon,
                     params=None,
-                    fill=recipe.fill or "interpolate",
+                    fill=recipe.fill,
                     freq=recipe.freq,
                     save=True,
                     from_scratch=True,
@@ -853,7 +878,7 @@ class Runtime:
         fit: bool = True,
         evaluate_: bool = True,
         save: bool = False,
-        fill: str = "interpolate",
+        fill: str | None = None,
         freq: str | None = None,
         time_column: str | None = None,
         include_history: bool = True,
@@ -871,9 +896,9 @@ class Runtime:
         _validate_limits(params)
         if horizon is not None:
             horizon = _validate_horizon(horizon)
-        if target is None and isinstance(data, dict):
-            payload_target = data.get("target")
-            if isinstance(payload_target, str) and payload_target:
+        if target is None:
+            payload_target = _payload_target(data)
+            if payload_target:
                 target = payload_target
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
@@ -901,8 +926,11 @@ class Runtime:
                     shared = (engine, man)
             catalog_entry = self._lookup(man.get("catalog") or man.get("engine") or ref)
             is_adapter_here = catalog_entry is not None and catalog_entry.backend != "builtin"
-            if is_adapter_here and series.freq:
-                engine.params["freq"] = series.freq
+            if is_adapter_here:
+                if fit:
+                    engine.params["horizon"] = max(horizon, int(engine.params.get("horizon") or 0))
+                if series.freq:
+                    engine.params["freq"] = series.freq
             season = int(engine.params.get("seasonality") or 0) or infer_seasonality(y)
             eval_metrics: Json = {}
             if evaluate_ and len(y) >= 16:
@@ -1007,7 +1035,9 @@ class Runtime:
                             "freq": series.freq,
                             "target": column,
                             "time_column": series.time_col,
-                            "fill": fill,
+                            "fill": fill
+                            or (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+                            or "interpolate",
                             "market_options": _market_persist_options(series),
                         },
                         "metrics": eval_metrics,
@@ -1057,7 +1087,7 @@ class Runtime:
         holdout: float | int | None = None,
         epochs: int | None = None,
         lr: float | None = None,
-        fill: str = "interpolate",
+        fill: str | None = None,
         freq: str | None = None,
         time_column: str | None = None,
         save: bool = True,
@@ -1089,9 +1119,9 @@ class Runtime:
                 raise RuntimeError_("holdout must be a non-negative number")
             if not math.isfinite(float(holdout)) or float(holdout) < 0:
                 raise RuntimeError_("holdout must be a non-negative number")
-        if target is None and isinstance(data, dict):
-            payload_target = data.get("target")
-            if isinstance(payload_target, str) and payload_target:
+        if target is None:
+            payload_target = _payload_target(data)
+            if payload_target:
                 target = payload_target
         target = _canonical_targets(series, target)
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
@@ -1184,7 +1214,9 @@ class Runtime:
             "freq": series.freq,
             "target": column,
             "time_column": series.time_col,
-            "fill": fill,
+            "fill": fill
+            or (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+            or "interpolate",
             "market_options": _market_persist_options(series),
         }
         if save:

@@ -550,6 +550,56 @@ def test_corrupt_custom_manifest_reported_by_resolve_and_show(runtime: Runtime):
     assert runtime.delete("custom") == "custom:latest"
 
 
+def test_nested_wrapper_target_precedence(runtime: Runtime):
+    values = {
+        "values": {
+            "sales": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "orders": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+        },
+    }
+    payload = {"source": {"source": values, "target": "sales,orders"}}
+    result = runtime.forecast("theta", payload, horizon=2, evaluate_=False)
+    assert result["targets"] == ["sales", "orders"]
+    with pytest.raises(DataError, match="single target"):
+        runtime.train("theta", payload, horizon=2, save=False)
+    all_payload = {"source": {"source": values, "target": "all"}}
+    all_result = runtime.forecast("theta", all_payload, horizon=2, evaluate_=False)
+    assert all_result["targets"] == ["sales", "orders"]
+
+
+def test_alias_market_override_beats_persisted(runtime: Runtime, monkeypatch):
+    from types import SimpleNamespace
+
+    from tfa import markets
+
+    index = pd.DatetimeIndex(pd.date_range("2026-01-01", periods=12, freq="D"), name="timestamp")
+    calls: list[dict] = []
+
+    def fake_fetch(source, **kwargs):
+        calls.append(dict(kwargs))
+        frame = pd.DataFrame({"price": np.linspace(0.2, 0.4, 12)}, index=index)
+        meta = {"provider": "kalshi", "title": "Test", "series": kwargs.get("series", "price")}
+        return SimpleNamespace(frame=frame, meta=meta, target=kwargs.get("series", "price"))
+
+    monkeypatch.setattr(markets, "fetch", fake_fetch)
+    source = "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+    runtime.train(
+        "theta",
+        {"source": source, "market_candidates": "all"},
+        target="price",
+        horizon=2,
+        save=True,
+    )
+    calls.clear()
+    runtime.forecast(
+        "theta",
+        {"source": source, "market_candidates": 1},
+        horizon=2,
+        evaluate_=False,
+    )
+    assert calls and calls[-1]["candidates"] == 1
+
+
 def test_dict_payload_target_series_columns_are_data(runtime: Runtime):
     payload = {
         "date": [f"2024-02-{i:02d}" for i in range(1, 13)],
@@ -571,10 +621,15 @@ def test_adapter_inference_does_not_overwrite_trained_horizon(runtime: Runtime, 
                 {"unique_id": [0] * 4, "ds": list(range(4)), "y": [1.0, 2.0, 3.0, 4.0]}
             )
 
-    engine = NeuralForecastEngine(klass="PatchTST", horizon=4)
-    engine._fitted = True
-    engine.trained_horizon_ = 4
-    engine._nf = FakeNF()
+    class FakeEngine(NeuralForecastEngine):
+        def _fit(self, y):
+            self.trained_horizon_ = int(self.params.get("horizon") or 24)
+            self._fitted = True
+            self.fitted_ = y.copy()
+            self._nf = FakeNF()
+
+    engine = FakeEngine(klass="PatchTST", horizon=4)
+    engine._fit(np.arange(10, dtype=float))
     with pytest.raises(OptionalBackendError, match="trained for horizon 4"):
         engine.predict(5)
 
@@ -592,6 +647,9 @@ def test_adapter_inference_does_not_overwrite_trained_horizon(runtime: Runtime, 
         with pytest.raises(OptionalBackendError, match="trained for horizon 4"):
             runtime.forecast("adapter", csv_path, horizon=5, fit=False, evaluate_=False)
         assert engine.params["horizon"] == 4
+        result = runtime.forecast("adapter", csv_path, horizon=5, fit=True, evaluate_=False)
+        assert len(result["values"]) == 5
+        assert engine.params["horizon"] == 5
     finally:
         runtime.store.load_engine = original_load
 

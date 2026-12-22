@@ -313,9 +313,7 @@ def cmd_run(args, client: Client | None, runtime: Runtime | None) -> int:
         "fit": not args.no_fit,
         "evaluate_": not args.no_eval,
         "save": args.save,
-        "fill": args.fill
-        if client is not None
-        else (args.fill or defaults.get("fill") or "interpolate"),
+        "fill": args.fill if client is not None else (args.fill or defaults.get("fill")),
         "freq": args.freq if client is not None else (args.freq or defaults.get("freq")),
         "time_column": args.time_column
         if client is not None
@@ -355,9 +353,7 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
         "holdout": args.holdout,
         "epochs": args.epochs,
         "lr": args.lr,
-        "fill": args.fill
-        if client is not None
-        else (args.fill or defaults.get("fill") or "interpolate"),
+        "fill": args.fill if client is not None else (args.fill or defaults.get("fill")),
         "freq": args.freq if client is not None else (args.freq or defaults.get("freq")),
         "time_column": args.time_column
         if client is not None
@@ -379,7 +375,7 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
 
 
 def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
-    path = Path(args.file).expanduser()
+    path = Path(args.file).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Modelfile not found: {path}")
     text = path.read_text(encoding="utf-8")
@@ -737,7 +733,7 @@ def cmd_live(args, client: Client | None, runtime: Runtime | None) -> int:
         retrain_interval=args.retrain_interval,
         epochs=args.epochs,
         lr=args.lr,
-        fill=args.fill or defaults.get("fill") or "interpolate",
+        fill=args.fill or defaults.get("fill"),
         freq=args.freq or defaults.get("freq"),
         time_column=args.time_column or defaults.get("time_column"),
         save=not args.no_save,

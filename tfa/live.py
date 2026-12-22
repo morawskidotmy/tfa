@@ -89,7 +89,7 @@ class LiveOptions:
     retrain_interval: float = 0.0
     epochs: int | None = None
     lr: float | None = None
-    fill: str = "interpolate"
+    fill: str | None = None
     freq: str | None = None
     time_column: str | None = None
     save: bool = True
@@ -123,7 +123,13 @@ class LiveOptions:
             self.lr = _live_number(self.lr, "lr", positive=True)
             if self.lr > 10:
                 raise ValueError("lr must be <= 10")
-        if self.fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
+        if self.fill is not None and self.fill not in {
+            "interpolate",
+            "ffill",
+            "drop",
+            "zero",
+            "none",
+        }:
             raise ValueError("fill must be one of: interpolate, ffill, drop, zero, none")
         if self.emit not in {"change", "always"}:
             raise ValueError("emit must be 'change' or 'always'")
@@ -583,7 +589,13 @@ class LiveRunner:
                         "freq": self._series.freq,
                         "target": self._target,
                         "time_column": self.options.time_column or self._series.time_col,
-                        "fill": self.options.fill,
+                        "fill": self.options.fill
+                        or (
+                            self._series.meta.get("fill")
+                            if isinstance(self._series.meta, dict)
+                            else None
+                        )
+                        or "interpolate",
                         "market_options": _market_persist_options(self._series),
                     },
                     "metrics": self._tracker.metrics(),
@@ -799,8 +811,13 @@ class LiveRunner:
                 else:
                     self._target = series.targets[0]
             self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
-            if self._is_adapter and series.freq:
-                engine.params["freq"] = series.freq
+            if self._is_adapter:
+                if self.options.fit_initial or not engine.is_fitted:
+                    engine.params["horizon"] = max(
+                        self._horizon, int(engine.params.get("horizon") or 0)
+                    )
+                if series.freq:
+                    engine.params["freq"] = series.freq
             y = series.values(self._target)
             if not np.all(np.isfinite(y)):
                 raise DataError(

@@ -36,7 +36,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, catalog, config
-from .data import is_source_wrapper
+from .data import is_source_wrapper, unwrap_source
 from .jsonutil import dumps as json_dumps
 from .live import LiveOptions, LiveRunner
 from .models import UnknownModelError
@@ -442,23 +442,14 @@ class TFAHandler(BaseHTTPRequestHandler):
         return models
 
     @staticmethod
-    def _unwrap_source(source: Any) -> Any:
-        current = source
-        depth = 0
-        while is_source_wrapper(current) and depth < 20:
-            current = current["source"]
-            depth += 1
-        return current
-
-    @classmethod
-    def _reject_stdin(cls, source: Any) -> Any:
-        if cls._unwrap_source(source) == "-":
+    def _reject_stdin(source: Any) -> Any:
+        if unwrap_source(source) == "-":
             raise ValueError("stdin source '-' is not supported by the HTTP API")
         return source
 
-    @classmethod
-    def _validate_source_path(cls, source: Any) -> None:
-        current = cls._unwrap_source(source)
+    @staticmethod
+    def _validate_source_path(source: Any) -> None:
+        current = unwrap_source(source)
         if isinstance(current, Path):
             current = str(current)
         if isinstance(current, str) and "\n" not in current and "://" not in current:
@@ -601,9 +592,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 fit=_bool_field(body, "fit", True),
                 evaluate_=_bool_alias(body, "evaluate", "evaluate_", True),
                 save=_bool_field(body, "save", False),
-                fill=body.get("fill")
-                if body.get("fill") is not None
-                else defaults.get("fill", "interpolate"),
+                fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
                 freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
                 time_column=body.get("time_column")
                 if body.get("time_column") is not None
@@ -637,9 +626,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             time_column=body.get("time_column")
             if body.get("time_column") is not None
             else defaults.get("time_column"),
-            fill=body.get("fill")
-            if body.get("fill") is not None
-            else defaults.get("fill", "interpolate"),
+            fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
         )
 
     def _train(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -670,9 +657,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 holdout=body.get("holdout"),
                 epochs=body.get("epochs"),
                 lr=body.get("lr"),
-                fill=body.get("fill")
-                if body.get("fill") is not None
-                else defaults.get("fill", "interpolate"),
+                fill=body.get("fill") if body.get("fill") is not None else defaults.get("fill"),
                 freq=body.get("freq") if body.get("freq") is not None else defaults.get("freq"),
                 time_column=body.get("time_column")
                 if body.get("time_column") is not None
@@ -711,7 +696,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             retrain_interval=option("retrain_interval", 0.0),
             epochs=body.get("epochs"),
             lr=body.get("lr"),
-            fill=option("fill", defaults.get("fill", "interpolate")),
+            fill=option("fill", defaults.get("fill")),
             freq=option("freq", defaults.get("freq")),
             time_column=option("time_column", defaults.get("time_column")),
             save=_bool_field(body, "save", True),

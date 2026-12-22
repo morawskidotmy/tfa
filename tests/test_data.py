@@ -322,6 +322,36 @@ def test_wrapper_predicate_and_table_payload_columns(tmp_path: Path):
     assert source_target.n == 3
 
 
+def test_wrapper_and_payload_fill_options(tmp_path: Path):
+    path = tmp_path / "missing.csv"
+    path.write_text(
+        "date,y\n2024-01-01,1\n2024-01-02,\n2024-01-03,3\n2024-01-04,\n",
+        encoding="utf-8",
+    )
+    zeroed = load_data({"source": str(path), "fill": "zero"})
+    assert zeroed.values().tolist() == [1.0, 0.0, 3.0, 0.0]
+    csv_text = path.read_text(encoding="utf-8")
+    dropped = load_data({"csv": csv_text, "fill": "drop"})
+    assert dropped.values().tolist() == [1.0, 3.0]
+    forwarded = load_data({"source": str(path), "fill": "ffill"})
+    assert forwarded.values().tolist() == [1.0, 1.0, 3.0, 3.0]
+
+
+def test_nested_wrapper_depth_limit(tmp_path: Path):
+    path = tmp_path / "wrapped.csv"
+    path.write_text("date,y\n2024-01-01,1\n2024-01-02,2\n", encoding="utf-8")
+    nested: object = str(path)
+    for _ in range(5):
+        nested = {"source": nested, "target": "y"}
+    loaded = load_data(nested)
+    assert loaded.targets == ["y"]
+    too_deep: object = str(path)
+    for _ in range(25):
+        too_deep = {"source": too_deep}
+    with pytest.raises(DataError, match="nesting is too deep"):
+        load_data(too_deep)
+
+
 def test_source_key_payloads_and_wrappers(tmp_path: Path):
     payload = load_data({"source": "sensor-a", "y": [1.0, 2.0, 3.0]})
     assert payload.targets == ["y"]

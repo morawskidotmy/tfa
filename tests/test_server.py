@@ -1011,6 +1011,11 @@ def test_server_rejects_stdin_and_directory_sources(live_server, tmp_path: Path)
             {"name": "bad", "modelfile": "FROM theta\n", "params": ["x"]},
         ),
     ]
+    deep: object = "-"
+    for _ in range(21):
+        deep = {"source": deep}
+    cases.append(("/api/forecast", {"model": "naive", "data": deep}))
+    cases.append(("/api/inspect", {"data": deep}))
     for endpoint, payload in cases:
         request = urllib.request.Request(
             url + endpoint,
