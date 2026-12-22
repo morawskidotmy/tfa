@@ -768,6 +768,22 @@ def test_non_string_resolve_and_corrupt_modelfile_show(runtime: Runtime, csv_pat
     assert "modelfile" in info
 
 
+def test_corrupt_manifest_can_be_deleted_and_resolve_reports_corruption(
+    runtime: Runtime, csv_path: Path
+):
+    runtime.train("theta", csv_path, horizon=2, save=True)
+    manifest = runtime.store.path_for("theta") / "manifest.json"
+    manifest.write_bytes(b"\xff\xfe")
+    with pytest.raises(RuntimeError, match="corrupt manifest"):
+        runtime.resolve("theta")
+    assert runtime.delete("theta") == "theta:latest"
+    assert not runtime.store.exists("theta")
+
+    runtime.train("theta", csv_path, horizon=2, save=True)
+    manifest.write_text("{broken", encoding="utf-8")
+    assert runtime.delete("theta") == "theta:latest"
+
+
 def test_resolve_without_auto_pull(runtime: Runtime):
     with pytest.raises(ModelNotFound):
         runtime.resolve("theta", auto_pull=False)

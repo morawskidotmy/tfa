@@ -460,6 +460,34 @@ def test_mlp_seed_is_deterministic(seasonal_y: np.ndarray):
     np.testing.assert_allclose(a.predict(6).mean, b.predict(6).mean, rtol=1e-10)
 
 
+def test_ensemble_raises_when_all_candidates_fail():
+    class Failing(BaseEngine):
+        name = "failing"
+
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+
+        def _predict(self, horizon):
+            raise ModelError("boom")
+
+    class NaNs(BaseEngine):
+        name = "nans"
+
+        def _fit(self, y):
+            self.fitted_ = y.copy()
+
+        def _predict(self, horizon):
+            return np.full(horizon, np.nan)
+
+    for candidate in (Failing(), NaNs()):
+        ensemble = build_engine("ensemble", {"candidates": "naive"})
+        ensemble._fitted = True
+        ensemble.engines_ = [candidate]
+        ensemble.weights_ = np.array([1.0])
+        with pytest.raises(ModelError):
+            ensemble.predict(3)
+
+
 def test_ensemble_weights_and_best_mode(seasonal_y: np.ndarray):
     ensemble = build_engine(
         "ensemble", {"seasonality": 12, "candidates": "theta,holt_winters,seasonal_naive"}

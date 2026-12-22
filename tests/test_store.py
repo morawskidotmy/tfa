@@ -165,6 +165,30 @@ def test_malformed_manifest_fields_are_rejected(store: ModelStore, seasonal_y: n
     assert loaded.is_fitted
 
 
+def test_manifest_field_type_validation(store: ModelStore, seasonal_y: np.ndarray):
+    engine = build_engine("naive").fit(seasonal_y)
+    store.create("theta", "naive")
+    store.save_engine("theta", engine)
+    manifest_path = store.path_for("theta") / "manifest.json"
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for key, bad in (
+        ("params", ["x"]),
+        ("state", ["x"]),
+        ("data", ["x"]),
+        ("metrics", ["x"]),
+        ("engine", 123),
+        ("catalog", 123),
+        ("state_file", 123),
+        ("state_rev", 123),
+    ):
+        candidate = dict(raw)
+        candidate[key] = bad
+        manifest_path.write_text(json.dumps(candidate), encoding="utf-8")
+        assert store.list() == []
+        with pytest.raises(StoreError, match="corrupt manifest"):
+            store.read_manifest("theta")
+
+
 def test_corrupt_weights_raise_store_error(store: ModelStore, seasonal_y: np.ndarray):
     engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
     store.create("theta", "theta", engine.params)

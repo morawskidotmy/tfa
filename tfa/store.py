@@ -55,6 +55,19 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
+def _validate_manifest_fields(manifest: dict[str, Any], ref: str) -> None:
+    if "name" in manifest and (
+        not isinstance(manifest["name"], str) or not manifest["name"].strip()
+    ):
+        raise StoreError(f"corrupt manifest for {ref}: invalid name")
+    for key in ("params", "state", "data", "metrics"):
+        if key in manifest and manifest[key] is not None and not isinstance(manifest[key], dict):
+            raise StoreError(f"corrupt manifest for {ref}: {key} must be an object")
+    for key in ("engine", "catalog", "state_file", "state_rev"):
+        if key in manifest and manifest[key] is not None and not isinstance(manifest[key], str):
+            raise StoreError(f"corrupt manifest for {ref}: {key} must be a string")
+
+
 def split_ref(ref: str) -> tuple[str, str]:
     ref = str(ref).strip()
     if not ref:
@@ -153,11 +166,13 @@ class ModelStore:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if (
-                not isinstance(data, dict)
-                or not isinstance(data.get("name"), str)
-                or not data["name"].strip()
-            ):
+            if not isinstance(data, dict):
+                continue
+            try:
+                _validate_manifest_fields(data, str(data.get("name") or path.parent.name))
+            except StoreError:
+                continue
+            if not data.get("name"):
                 continue
             data["_path"] = str(path.parent)
             data["size"] = self._dir_size(path.parent)
@@ -180,10 +195,7 @@ class ModelStore:
             raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise StoreError(f"corrupt manifest for {ref}: expected a JSON object")
-        if "name" in manifest and (
-            not isinstance(manifest["name"], str) or not manifest["name"].strip()
-        ):
-            raise StoreError(f"corrupt manifest for {ref}: invalid name")
+        _validate_manifest_fields(manifest, ref)
         manifest.setdefault("name", normalize_ref(ref))
         manifest["_path"] = str(path.parent)
         manifest["size"] = self._dir_size(path.parent)
@@ -270,7 +282,13 @@ class ModelStore:
         with self.lock():
             resolved = self.find(ref)
             if resolved is None:
-                raise ModelNotFound(f"model {ref!r} not found")
+                try:
+                    canonical = normalize_ref(ref)
+                except StoreError as exc:
+                    raise ModelNotFound(f"model {ref!r} not found") from exc
+                if not self.path_for(canonical).exists():
+                    raise ModelNotFound(f"model {ref!r} not found")
+                resolved = canonical
             shutil.rmtree(self.path_for(resolved))
 
     def copy(self, source: str, destination: str) -> str:

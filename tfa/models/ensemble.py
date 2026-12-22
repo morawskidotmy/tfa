@@ -185,8 +185,12 @@ class EnsembleEngine(BaseEngine):
         mask = np.isfinite(matrix)
         weighted = np.nansum(matrix * weights[:, None], axis=0)
         denom = np.sum(mask * weights[:, None], axis=0)
-        denom[denom == 0] = 1.0
-        return weighted / denom
+        result = np.full(horizon, np.nan)
+        valid = denom > 0
+        result[valid] = weighted[valid] / denom[valid]
+        if not np.any(np.isfinite(result)):
+            raise ModelError("ensemble: all candidates failed to forecast")
+        return result
 
     def describe(self) -> dict[str, Any]:
         info = super().describe()

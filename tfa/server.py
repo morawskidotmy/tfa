@@ -436,11 +436,23 @@ class TFAHandler(BaseHTTPRequestHandler):
             )
         return models
 
+    @staticmethod
+    def _reject_stdin(source: Any) -> Any:
+        if source == "-" or (
+            isinstance(source, dict)
+            and source.get("source") == "-"
+            and not any(key in source for key in ("values", "csv", "data"))
+        ):
+            raise ValueError("stdin source '-' is not supported by the HTTP API")
+        return source
+
     def _data(self, body: dict[str, Any]) -> Any:
         if body.get("data") is not None:
-            return self._market_options(body, body["data"])
+            source = self._reject_stdin(body["data"])
+            return self._market_options(body, source)
         if body.get("source") is not None:
-            return self._market_options(body, body["source"])
+            source = self._reject_stdin(body["source"])
+            return self._market_options(body, source)
         if body.get("csv") is not None:
             return {"csv": body["csv"]}
         if body.get("values") is not None:
@@ -492,6 +504,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 "no data supplied; pass `data`, `source`, `csv` or `values`, "
                 "or train the model with a data source first"
             )
+        source = self._reject_stdin(source)
         options = dict(data.get("market_options") or {})
         if body is not None:
             options.update(self._market_fields(body))

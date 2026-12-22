@@ -782,18 +782,20 @@ class LiveRunner:
                     raise DataError(f"target {requested!r} not in {list(series.frame.columns)}")
             if not explicit_target:
                 market_series = str(self.options.market_series or "").strip().lower()
+                manifest_target = manifest.get("target")
+                matched = None
+                if manifest_target:
+                    first = str(manifest_target).split(",")[0].strip()
+                    matched = match_column(first)
                 if market_series and market_meta:
-                    matched = match_column(market_series)
-                    self._target = matched or series.targets[0]
+                    matched_series = match_column(market_series)
+                    self._target = matched_series or series.targets[0]
+                elif matched is not None:
+                    self._target = matched
                 elif market_meta.get("multi_series"):
                     self._target = leader()
                 else:
-                    manifest_target = manifest.get("target")
-                    matched = None
-                    if manifest_target:
-                        first = str(manifest_target).split(",")[0].strip()
-                        matched = match_column(first)
-                    self._target = matched or series.targets[0]
+                    self._target = series.targets[0]
             self._horizon = _validate_horizon(self.options.horizon, manifest.get("horizon"))
             if self._is_adapter:
                 engine.params["horizon"] = max(

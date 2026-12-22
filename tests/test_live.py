@@ -883,6 +883,46 @@ def test_live_runner_survives_target_rename_and_missing_column(runtime, tmp_path
     assert events[-1]["event"] == "stopped"
 
 
+def test_live_market_saved_target_precedes_leader(runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+            }
+        },
+    )
+    runtime.store.create("naive", "naive", target="Gavin Newsom", force=True)
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=series,
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "Gavin Newsom"
+    assert len(initial["market_items"]) == 3
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

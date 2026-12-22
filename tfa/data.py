@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -488,21 +489,27 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 
 def _download(url: str) -> tuple[bytes, str]:
     request = urllib.request.Request(url, headers={"User-Agent": "tfa/0.1"})
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - user supplied
-        content_type = response.headers.get_content_type()
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = response.read(64 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_DOWNLOAD_BYTES:
-                raise DataError(
-                    f"download exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit: {url}"
-                )
-            chunks.append(chunk)
-        return b"".join(chunks), content_type
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - user supplied
+            content_type = response.headers.get_content_type()
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise DataError(
+                        f"download exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit: {url}"
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks), content_type
+    except DataError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise DataError(f"could not download {url}: {reason}") from exc
 
 
 def _read_source(
@@ -576,6 +583,8 @@ def _read_source(
             f"data source not found: {path}\n"
             f"Tip: pass a CSV/JSON file, a URL, or inline CSV via --data"
         )
+    if not path.is_file():
+        raise DataError(f"data source is not a file: {path}")
     suffix = path.suffix.lower()
     resolved = str(path.resolve())
     if suffix in {".parquet", ".pq"}:
@@ -583,12 +592,19 @@ def _read_source(
             return pd.read_parquet(path), resolved, suffix
         except ImportError as exc:
             raise DataError("parquet support needs pyarrow: uv pip install 'tfa[parquet]'") from exc
+        except (OSError, ValueError) as exc:
+            raise DataError(f"could not read {path}: {exc}") from exc
     if suffix in {".xlsx", ".xls"}:
         try:
             return pd.read_excel(path), resolved, suffix
         except ImportError as exc:
             raise DataError("Excel support needs openpyxl: uv pip install 'tfa[excel]'") from exc
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except (OSError, ValueError) as exc:
+            raise DataError(f"could not read {path}: {exc}") from exc
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        raise DataError(f"could not read {path}: {exc}") from exc
     return _read_text(text, suffix, delimiter), resolved, suffix
 
 

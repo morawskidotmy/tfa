@@ -403,10 +403,12 @@ class Runtime:
                     display=entry.label,
                     source="catalog",
                 )
-            except ModelExists:
+            except ModelExists as exc:
                 existing = self.store.find(ref) or self.store.find(name)
                 if existing is not None and not force:
                     return self.store.read_manifest(existing), False
+                if self.store.exists(name):
+                    raise StoreError(f"corrupt manifest for {name}") from exc
                 raise
         return manifest, True
 
@@ -729,7 +731,13 @@ class Runtime:
     def delete(self, ref: str) -> str:
         resolved = self.store.find(ref)
         if resolved is None:
-            raise ModelNotFound(f"model {ref!r} not found")
+            try:
+                canonical = normalize_ref(ref)
+            except StoreError as exc:
+                raise ModelNotFound(f"model {ref!r} not found") from exc
+            if not self.store.path_for(canonical).exists():
+                raise ModelNotFound(f"model {ref!r} not found")
+            resolved = canonical
         with self._name_lock(resolved):
             self.store.delete(resolved)
         return resolved

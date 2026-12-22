@@ -288,6 +288,19 @@ def test_datetime_columns_are_not_numeric_targets():
     assert isinstance(values.index, pd.DatetimeIndex)
 
 
+def test_data_source_errors_are_clean(tmp_path: Path, monkeypatch):
+    with pytest.raises(DataError, match="not a file"):
+        load_data(tmp_path)
+    import urllib.error
+
+    def fail_urlopen(*args, **kwargs):
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr("tfa.data.urllib.request.urlopen", fail_urlopen)
+    with pytest.raises(DataError, match="could not download"):
+        load_data("https://example.com/sales.csv")
+
+
 def test_single_record_json_and_inline_jsonl(tmp_path: Path):
     one = '{"timestamp": "2024-01-01", "y": 1}'
     path = tmp_path / "one.json"

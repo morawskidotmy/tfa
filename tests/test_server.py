@@ -980,6 +980,18 @@ def test_non_string_model_names_rejected(live_server):
         assert "error" in json.loads(exc.value.read().decode("utf-8"))
 
 
+def test_server_rejects_stdin_and_directory_sources(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    client = Client(url)
+    with pytest.raises(ClientError) as exc:
+        client.forecast("naive", "-", horizon=2, evaluate=False)
+    assert "400" in str(exc.value)
+    assert "stdin" in str(exc.value).lower()
+    with pytest.raises(ClientError) as exc:
+        client.inspect(str(tmp_path))
+    assert "400" in str(exc.value)
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")
