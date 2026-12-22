@@ -1010,6 +1010,14 @@ def test_server_rejects_stdin_and_directory_sources(live_server, tmp_path: Path)
             "/api/create",
             {"name": "bad", "modelfile": "FROM theta\n", "params": ["x"]},
         ),
+        (
+            "/api/create",
+            {
+                "name": "bad",
+                "modelfile": "FROM theta\n",
+                "data": str(tmp_path / "missing.csv"),
+            },
+        ),
     ]
     deep: object = "-"
     for _ in range(21):
@@ -1081,11 +1089,14 @@ def test_live_api_validates_before_headers(live_server, tmp_path: Path):
     )
     cases = [
         {"model": "naive", "source": str(tmp_path)},
+        {"model": "naive", "source": str(tmp_path / "missing.csv")},
         {"model": "naive", "source": str(path), "market_limit": "abc"},
         {"model": "naive", "source": str(path), "market_candidates": "bad"},
         {"model": "naive", "source": str(path), "target": ["sales"]},
         {"model": "naive", "source": str(path), "market_interval": "2h"},
         {"model": "naive", "source": str(path), "market_outcome": 5},
+        {"model": "naive", "source": str(path), "freq": ["D"]},
+        {"model": "naive", "source": str(path), "time_column": 5},
     ]
     for payload in cases:
         request = urllib.request.Request(
@@ -1119,6 +1130,21 @@ def test_deep_payload_rejected(live_server):
     request = urllib.request.Request(
         url + "/api/forecast",
         data=raw,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 400
+
+    deep_params: object = 1
+    for _ in range(120):
+        deep_params = {"x": deep_params}
+    request = urllib.request.Request(
+        url + "/api/forecast",
+        data=json.dumps({"model": "naive", "values": [1, 2, 3], "params": deep_params}).encode(
+            "utf-8"
+        ),
         headers={"Content-Type": "application/json"},
         method="POST",
     )

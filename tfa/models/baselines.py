@@ -28,6 +28,7 @@ class NaiveEngine(BaseEngine):
             return False
         self.last_ = float(values[-1])
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -52,6 +53,7 @@ class MeanEngine(BaseEngine):
             return False
         self.level_ = float(np.mean(values))
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -77,6 +79,7 @@ class DriftEngine(BaseEngine):
         self.last_ = float(values[-1])
         self.slope_ = float((values[-1] - values[0]) / max(1, values.size - 1))
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -116,4 +119,5 @@ class SeasonalNaiveEngine(BaseEngine):
         if self.seasonality_ > 1 and values.size >= self.seasonality_:
             self.last_season_ = values[-self.seasonality_ :].copy()
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True

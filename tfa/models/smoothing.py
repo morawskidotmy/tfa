@@ -95,6 +95,7 @@ class SESEngine(BaseEngine):
             level += self.alpha_ * (value - level)
         self.level_ = float(level)
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -157,6 +158,7 @@ class HoltEngine(BaseEngine):
             trend = trend + self.alpha_ * self.beta_ * err
         self.level_, self.trend_ = float(level), float(trend)
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -311,6 +313,7 @@ class HoltWintersEngine(BaseEngine):
             level, trend = new_level, new_trend
         self.level_, self.trend_ = float(level), float(trend)
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 
@@ -377,6 +380,7 @@ class CrostonEngine(BaseEngine):
                 self.last_idx_ = t
         self.z_, self.p_ = float(z), float(p)
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 

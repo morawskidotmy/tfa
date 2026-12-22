@@ -983,6 +983,37 @@ def test_malformed_json_is_reported(monkeypatch):
     assert "tfa/" in seen["headers"].get("User-agent", "")
 
 
+def test_market_json_recursion_errors_become_market_errors(monkeypatch):
+    class Response:
+        def __init__(self):
+            self.sent = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            if self.sent:
+                return b""
+            self.sent = True
+            return b'{"a": 1}'
+
+    def fake_urlopen(request, timeout=None):
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        markets.json,
+        "loads",
+        lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep")),
+    )
+    with pytest.raises(markets.MarketError, match="invalid JSON"):
+        markets._get_json("https://example.com/api", retries=0, service="Kalshi")
+    assert markets._error_text('{"a": 1}') == '{"a": 1}'
+
+
 def test_http_error_is_reported(monkeypatch):
     def fake_urlopen(request, timeout=None):
         raise urllib.error.HTTPError(

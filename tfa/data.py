@@ -377,12 +377,12 @@ def _read_csv_text(text: str, delimiter: str | None = None) -> pd.DataFrame:
 def _read_json_text(text: str) -> pd.DataFrame:
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if len(lines) > 1:
             try:
                 records = [json.loads(line) for line in lines]
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 records = []
             if records and all(isinstance(record, dict) for record in records):
                 return _payload_frame(records)
@@ -398,7 +398,7 @@ def _read_jsonl_text(text: str) -> pd.DataFrame:
             continue
         try:
             records.append(json.loads(line))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise DataError(f"invalid JSONL: {exc}") from exc
     if not records:
         raise DataError("empty JSONL payload")

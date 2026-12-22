@@ -135,6 +135,17 @@ class LiveOptions:
             raise ValueError("emit must be 'change' or 'always'")
         if self.target is not None and not isinstance(self.target, str):
             raise ValueError("target must be a string")
+        if self.freq is not None:
+            if not isinstance(self.freq, str):
+                raise ValueError("freq must be a string")
+            from .data import normalize_freq
+
+            try:
+                normalize_freq(self.freq)
+            except DataError as exc:
+                raise ValueError(str(exc)) from exc
+        if self.time_column is not None and not isinstance(self.time_column, str):
+            raise ValueError("time_column must be a string")
         if self.market_series is not None:
             series = str(self.market_series).lower()
             if series not in {"price", "volume", "open_interest"}:

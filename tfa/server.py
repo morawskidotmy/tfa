@@ -132,6 +132,18 @@ def _check_json_finite(value: Any) -> None:
             stack.extend(current)
 
 
+def _check_json_depth(value: Any, max_depth: int = 64) -> None:
+    stack = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("JSON body nesting is too deep")
+        if isinstance(current, dict):
+            stack.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, list):
+            stack.extend((item, depth + 1) for item in current)
+
+
 def _watch_disconnect(sock: socket.socket, runner: LiveRunner) -> None:
     while not runner.stop_event.is_set():
         try:
@@ -257,6 +269,7 @@ class TFAHandler(BaseHTTPRequestHandler):
             return {}
         if not isinstance(payload, dict):
             raise ValueError("request body must be a JSON object")
+        _check_json_depth(payload)
         _check_json_finite(payload)
         return payload
 
@@ -368,7 +381,7 @@ class TFAHandler(BaseHTTPRequestHandler):
                 _bool_field(body, "train", True)
                 data = self._data(body)
                 params = _params_field(body)
-                self._validate_source_path(data)
+                self._validate_source_path(data, require_exists=True)
                 self._stream(self._create(body, data, params))
             elif path == "/api/delete":
                 name = self._required(body, "name", "model")
@@ -449,14 +462,22 @@ class TFAHandler(BaseHTTPRequestHandler):
         return source
 
     @staticmethod
-    def _validate_source_path(source: Any) -> None:
+    def _validate_source_path(source: Any, *, require_exists: bool = False) -> None:
         current = unwrap_source(source)
         if isinstance(current, Path):
             current = str(current)
-        if isinstance(current, str) and "\n" not in current and "://" not in current:
+        if (
+            isinstance(current, str)
+            and "\n" not in current
+            and "://" not in current
+            and not current.lstrip().startswith(("{", "["))
+        ):
             path = Path(current).expanduser()
-            if path.exists() and not path.is_file():
-                raise ValueError(f"data source is not a file: {path}")
+            if path.exists():
+                if not path.is_file():
+                    raise ValueError(f"data source is not a file: {path}")
+            elif require_exists:
+                raise ValueError(f"data source not found: {path}")
 
     def _data(self, body: dict[str, Any]) -> Any:
         if body.get("data") is not None:
@@ -677,7 +698,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if source is None:
             source, defaults = self._manifest_source(model, body)
-        self._validate_source_path(source)
+        self._validate_source_path(source, require_exists=True)
 
         def option(key: str, default: Any) -> Any:
             value = body.get(key)

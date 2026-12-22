@@ -187,27 +187,29 @@ def _validate_params(value: Any, label: str = "params") -> None:
             return
         if not isinstance(value, dict):
             raise RuntimeError_("params must be a JSON object")
-    if value is None or isinstance(value, bool):
-        return
-    if isinstance(value, str):
-        try:
-            number = float(value)
-        except ValueError:
-            return
-        if not math.isfinite(number):
-            raise RuntimeError_(f"{label} must be finite")
-        return
-    if isinstance(value, (int, float, np.number)):
-        if not math.isfinite(float(value)):
-            raise RuntimeError_(f"{label} must be finite")
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            _validate_params(item, f"{label}.{key}")
-        return
-    if isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            _validate_params(item, f"{label}[{index}]")
+    stack: list[tuple[Any, str]] = [(value, label)]
+    while stack:
+        current, current_label = stack.pop()
+        if current is None or isinstance(current, bool):
+            continue
+        if isinstance(current, str):
+            try:
+                number = float(current)
+            except ValueError:
+                continue
+            if not math.isfinite(number):
+                raise RuntimeError_(f"{current_label} must be finite")
+            continue
+        if isinstance(current, (int, float, np.number)):
+            if not math.isfinite(float(current)):
+                raise RuntimeError_(f"{current_label} must be finite")
+            continue
+        if isinstance(current, dict):
+            for key, item in current.items():
+                stack.append((item, f"{current_label}.{key}"))
+        elif isinstance(current, (list, tuple)):
+            for index, item in enumerate(current):
+                stack.append((item, f"{current_label}[{index}]"))
 
 
 def _strict_int(value: Any, label: str, *, minimum: int, maximum: int) -> int:

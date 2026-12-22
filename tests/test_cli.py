@@ -341,6 +341,11 @@ def test_create_local_data_path_resolves_from_cwd(tmp_path: Path, monkeypatch, c
     subdir.mkdir()
     recipe = subdir / "recipe.Modelfile"
     recipe.write_text("FROM theta\nTARGET y\nHORIZON 2\n", encoding="utf-8")
+    decoy = subdir / "data.csv"
+    decoy.write_text(
+        "date,y\n" + "".join(f"2024-01-{i:02d},{100 + i}\n" for i in range(1, 16)),
+        encoding="utf-8",
+    )
     monkeypatch.chdir(tmp_path)
     assert (
         main(
@@ -361,6 +366,25 @@ def test_create_local_data_path_resolves_from_cwd(tmp_path: Path, monkeypatch, c
     shown = _json(capsys)
     assert shown["manifest"]["data"]["source"] == str(data.resolve())
     assert shown["manifest"]["target"] == "y"
+
+    data.unlink()
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "create",
+                "missing-data",
+                "-f",
+                "recipes/recipe.Modelfile",
+                "-d",
+                "data.csv",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert str(data.resolve()) in capsys.readouterr().err
+    assert not (tmp_path / "home" / "models" / "missing-data" / "latest").exists()
 
 
 def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsys):

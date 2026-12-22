@@ -487,62 +487,82 @@ class ModelStore:
 
     def load_engine(self, ref: str, params: dict[str, Any] | None = None):
         with self.lock():
-            resolved = self.find(ref)
-            if resolved is None:
-                corrupt = self.find_corrupt(ref)
-                if corrupt is not None:
-                    self.read_manifest(corrupt)
-                raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
-            manifest = self.read_manifest(resolved)
-            engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"
-            effective = dict(manifest.get("params") or {})
-            if params:
-                effective.update(params)
-            engine = build_engine(engine_name, effective)
-            state: dict[str, Any] = dict(manifest.get("state") or {})
-            state_file = manifest.get("state_file")
-            state_rev = manifest.get("state_rev")
-
-            def checked_state_path(name: Any, label: str) -> Path | None:
-                if name is None:
-                    return None
-                if (
-                    not isinstance(name, str)
-                    or not name
-                    or Path(name).name != name
-                    or name in {".", ".."}
-                ):
-                    raise StoreError(f"invalid {label} for {resolved}: {name!r}")
-                return self.path_for(resolved) / name
-
-            legacy_weights = checked_state_path(state_file, "state_file")
-            active_weights = (
-                checked_state_path(state_rev, "state_rev")
-                if state_rev is not None
-                else legacy_weights
-            )
-            if legacy_weights is not None and state_rev is None and not legacy_weights.is_file():
-                raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
-            if active_weights is not None:
-                if not active_weights.is_file():
-                    raise StoreError(
-                        f"weights file {active_weights.name!r} is missing for {resolved}"
+            for attempt in range(2):
+                resolved = self.find(ref)
+                if resolved is None:
+                    corrupt = self.find_corrupt(ref)
+                    if corrupt is not None:
+                        self.read_manifest(corrupt)
+                    raise ModelNotFound(
+                        f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`"
                     )
                 try:
-                    with np.load(active_weights, allow_pickle=False) as data:
-                        for key in data.files:
-                            state[key] = data[key]
-                except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
-                    raise StoreError(f"could not read weights for {resolved}: {exc}") from exc
-            if state:
-                try:
-                    engine.load_state(state)
-                except Exception as exc:  # noqa: BLE001 - surface incompatible stored state
-                    raise StoreError(
-                        f"stored state for {resolved} is incompatible with the requested "
-                        f"params: {exc}"
-                    ) from exc
-            return engine, manifest
+                    manifest = self.read_manifest(resolved)
+                    engine_name = manifest.get("engine") or manifest.get("catalog") or "auto"
+                    effective = dict(manifest.get("params") or {})
+                    if params:
+                        effective.update(params)
+                    engine = build_engine(engine_name, effective)
+                    state: dict[str, Any] = dict(manifest.get("state") or {})
+                    state_file = manifest.get("state_file")
+                    state_rev = manifest.get("state_rev")
+
+                    def checked_state_path(
+                        name: Any, label: str, _resolved: str = resolved
+                    ) -> Path | None:
+                        if name is None:
+                            return None
+                        if (
+                            not isinstance(name, str)
+                            or not name
+                            or Path(name).name != name
+                            or name in {".", ".."}
+                        ):
+                            raise StoreError(f"invalid {label} for {_resolved}: {name!r}")
+                        return self.path_for(_resolved) / name
+
+                    legacy_weights = checked_state_path(state_file, "state_file")
+                    active_weights = (
+                        checked_state_path(state_rev, "state_rev")
+                        if state_rev is not None
+                        else legacy_weights
+                    )
+                    if (
+                        legacy_weights is not None
+                        and state_rev is None
+                        and not legacy_weights.is_file()
+                    ):
+                        raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
+                    if active_weights is not None:
+                        if not active_weights.is_file():
+                            raise StoreError(
+                                f"weights file {active_weights.name!r} is missing for {resolved}"
+                            )
+                        try:
+                            with np.load(active_weights, allow_pickle=False) as data:
+                                for key in data.files:
+                                    state[key] = data[key]
+                        except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+                            raise StoreError(
+                                f"could not read weights for {resolved}: {exc}"
+                            ) from exc
+                    if state:
+                        try:
+                            engine.load_state(state)
+                        except Exception as exc:  # noqa: BLE001 - surface incompatible stored state
+                            raise StoreError(
+                                f"stored state for {resolved} is incompatible with the requested "
+                                f"params: {exc}"
+                            ) from exc
+                    return engine, manifest
+                except StoreError as exc:
+                    message = str(exc)
+                    if attempt == 0 and (
+                        "is missing" in message or "could not read weights" in message
+                    ):
+                        continue
+                    raise
+            raise StoreError(f"could not load weights for {ref}")
 
     def set_engine_params(self, ref: str, params: dict[str, Any]) -> dict[str, Any]:
         return self.update(ref, params=params)

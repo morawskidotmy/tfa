@@ -185,9 +185,7 @@ def _client_source(source: Any) -> Any:
     ):
         return source
     path = Path(source).expanduser()
-    if path.exists():
-        return str(path.resolve())
-    return source
+    return str(path.resolve())
 
 
 def _client_data(source: Any, args: argparse.Namespace) -> Any:

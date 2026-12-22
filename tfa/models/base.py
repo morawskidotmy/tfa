@@ -161,6 +161,11 @@ class BaseEngine(ABC):
         """
         return False
 
+    def _refresh_nonnegative(self, values: Any) -> None:
+        arr = np.asarray(values, dtype=float).reshape(-1)
+        arr = arr[np.isfinite(arr)]
+        self._nonnegative = bool(arr.size and np.all(arr >= 0))
+
     # -- persistence -------------------------------------------------------
     def to_state(self) -> dict[str, Any]:
         state: dict[str, Any] = {}

@@ -501,6 +501,13 @@ def test_live_options_reject_bad_values():
         {"retrain_interval": -1},
         {"max_updates": -1},
         {"horizon": 0},
+        {"freq": ["D"]},
+        {"time_column": 5},
+        {"market_limit": "abc"},
+        {"market_candidates": "bad"},
+        {"market_interval": "2h"},
+        {"market_outcome": 5},
+        {"target": ["x"]},
     ):
         with pytest.raises((ValueError, RuntimeError)):
             LiveOptions(model="naive", source="x.csv", **kwargs)

@@ -108,6 +108,7 @@ class AREngine(BaseEngine):
             return False
         self.history_ = values[-self.lags_ :].copy()
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return True
 
 

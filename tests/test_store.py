@@ -361,6 +361,32 @@ def test_save_engine_legacy_failure_and_update_manifest_false(
     np.testing.assert_allclose(loaded.predict(5).mean, expected_first, rtol=1e-8)
 
 
+def test_load_engine_retries_stale_manifest_revision(
+    store: ModelStore, seasonal_y: np.ndarray, monkeypatch
+):
+    first = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    second = build_engine("theta", {"seasonality": 12}).fit(seasonal_y + 100)
+    store.create("theta", "theta", first.params)
+    store.save_engine("theta", first)
+    old_manifest = store.read_manifest("theta")
+    store.save_engine("theta", second)
+    expected_new = second.predict(5).mean
+    real_read = store.read_manifest
+    calls = 0
+
+    def stale_read(ref):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return old_manifest
+        return real_read(ref)
+
+    monkeypatch.setattr(store, "read_manifest", stale_read)
+    loaded, _ = store.load_engine("theta")
+    assert calls >= 3
+    np.testing.assert_allclose(loaded.predict(5).mean, expected_new, rtol=1e-8)
+
+
 def test_concurrent_save_and_load_are_consistent(store: ModelStore, seasonal_y: np.ndarray):
     import threading
 

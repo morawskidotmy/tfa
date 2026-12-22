@@ -212,6 +212,7 @@ class EnsembleEngine(BaseEngine):
             if not engine.absorb(values):
                 updated = False
         self.n_obs_ = int(values.size)
+        self._refresh_nonnegative(values)
         return updated
 
     # -- nested persistence -------------------------------------------------

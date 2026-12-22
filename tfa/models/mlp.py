@@ -218,7 +218,7 @@ class MLPEngine(BaseEngine):
         values = np.asarray(y, float).reshape(-1)
         if values.size < self.lags_:
             return False
-        self._nonnegative = bool(values.size and np.all(values >= 0))
+        self._refresh_nonnegative(values)
         self.history_ = values[-self.lags_ :].copy()
         self.n_obs_ = int(values.size)
         return True

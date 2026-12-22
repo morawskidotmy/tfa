@@ -334,6 +334,21 @@ def test_market_default_fill_is_ffill_and_used_by_resample():
     assert series.frame["price"].iloc[2] == pytest.approx(0.4)
 
 
+def test_json_recursion_errors_become_data_errors(tmp_path: Path, monkeypatch):
+    import tfa.data as data_module
+
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(data_module.json, "loads", raise_recursion)
+    with pytest.raises(DataError, match="invalid JSON"):
+        load_data('{"y": [1, 2]}')
+    path = tmp_path / "x.jsonl"
+    path.write_text('{"y": 1}\n{"y": 2}\n', encoding="utf-8")
+    with pytest.raises(DataError, match="invalid JSONL"):
+        load_data(path)
+
+
 def test_deep_payload_nesting_is_clean_error():
     payload: object = {"values": [1.0, 2.0, 3.0]}
     for _ in range(25):

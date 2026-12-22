@@ -233,6 +233,39 @@ def test_clone_does_not_share_mutable_weights():
     assert ensemble.fitted_[0] != 9999.0
 
 
+def test_all_engines_refresh_nonnegative_on_absorb():
+    positive = np.arange(40, dtype=float) + 10.0
+    params = {
+        "seasonality": 1,
+        "lags": 4,
+        "hidden": "4",
+        "epochs": 3,
+        "candidates": "naive,mean",
+    }
+    names = [
+        "naive",
+        "mean",
+        "drift",
+        "seasonal_naive",
+        "ses",
+        "holt",
+        "holt_winters",
+        "croston",
+        "ar",
+        "mlp",
+        "ensemble",
+    ]
+    for name in names:
+        engine = build_engine(name, params).fit(positive)
+        assert engine._nonnegative is True
+        negative_tail = np.concatenate([positive, [-1.0, -2.0]])
+        assert engine.absorb(negative_tail)
+        assert engine._nonnegative is False, name
+        positive_tail = np.concatenate([positive, [1.0, 2.0, 3.0, 4.0]])
+        assert engine.absorb(positive_tail)
+        assert engine._nonnegative is True, name
+
+
 def test_mlp_finetune_and_absorb_update_nonnegative_flag():
     positive = np.arange(30, dtype=float) + 5.0
     negative = -np.arange(30, dtype=float) - 5.0
