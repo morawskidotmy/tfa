@@ -179,6 +179,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
 
     def _json(self, payload: Any, status: int = 200) -> None:
@@ -187,6 +188,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 

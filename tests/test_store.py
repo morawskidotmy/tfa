@@ -292,7 +292,9 @@ def test_save_engine_legacy_failure_and_update_manifest_false(
 
     monkeypatch.undo()
     store.save_engine("theta", first)
+    revisions_before = {p.name for p in path.glob("weights-*.npz")}
     store.save_engine("theta", second, update_manifest=False)
+    assert {p.name for p in path.glob("weights-*.npz")} == revisions_before
     loaded, _ = store.load_engine("theta")
     np.testing.assert_allclose(loaded.predict(5).mean, expected_first, rtol=1e-8)
 

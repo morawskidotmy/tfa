@@ -434,7 +434,8 @@ class Runtime:
     ) -> SeriesData:
         if isinstance(data, SeriesData):
             return data
-        if target is not None or _market_series_requested(data):
+        payload_target = data.get("target") if isinstance(data, dict) else None
+        if target is not None or payload_target is not None or _market_series_requested(data):
             return load_data(data, target=target, fill=fill, freq=freq, time_column=time_column)
         hint = self._manifest_target_hint(model)
         if hint:

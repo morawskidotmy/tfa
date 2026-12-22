@@ -374,6 +374,14 @@ def _read_json_text(text: str) -> pd.DataFrame:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) > 1:
+            try:
+                records = [json.loads(line) for line in lines]
+            except json.JSONDecodeError:
+                records = []
+            if records and all(isinstance(record, dict) for record in records):
+                return _payload_frame(records)
         raise DataError(f"invalid JSON: {exc}") from exc
     return _payload_frame(payload)
 
@@ -416,9 +424,16 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                 timestamps = payload.get("index")
             target_name = str(payload.get("target") or payload.get("name") or "value")
             if isinstance(values, dict):
-                frame = pd.DataFrame(values)
+                scalar_dict = all(
+                    not isinstance(value, (list, tuple, dict, set, pd.Series, np.ndarray))
+                    for value in values.values()
+                )
+                frame = pd.DataFrame([values]) if scalar_dict else pd.DataFrame(values)
                 if timestamps is not None:
-                    stamps = list(timestamps)
+                    if isinstance(timestamps, (list, tuple, pd.Index, np.ndarray)):
+                        stamps = list(timestamps)
+                    else:
+                        stamps = [timestamps]
                     if len(stamps) != len(frame):
                         raise DataError(
                             f"timestamps length ({len(stamps)}) does not match "
@@ -431,7 +446,10 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                 return frame
             frame = pd.DataFrame({target_name: list(values)})
             if timestamps is not None:
-                stamps = list(timestamps)
+                if isinstance(timestamps, (list, tuple, pd.Index, np.ndarray)):
+                    stamps = list(timestamps)
+                else:
+                    stamps = [timestamps]
                 if len(stamps) != len(frame):
                     raise DataError(
                         f"timestamps length ({len(stamps)}) does not match "
@@ -442,6 +460,11 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                     raise DataError(f"time column {time_name!r} collides with a value column")
                 frame.insert(0, time_name, stamps)
             return frame
+        if payload and all(
+            not isinstance(value, (list, tuple, dict, set, pd.Series, np.ndarray))
+            for value in payload.values()
+        ):
+            return pd.DataFrame([payload])
         try:
             return pd.DataFrame(payload)
         except ValueError as exc:

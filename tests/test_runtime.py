@@ -493,6 +493,26 @@ def test_saved_target_used_when_data_is_supplied(runtime: Runtime, tmp_path: Pat
     assert result["target"] == "sales"
 
 
+def test_dict_payload_target_overrides_saved_manifest_target(runtime: Runtime, tmp_path: Path):
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    runtime.train("theta", str(path), target="sales", horizon=2, save=True)
+    payload = {
+        "values": {
+            "sales": [100, 101, 102, 103, 104, 105, 106, 107],
+            "orders": [10, 12, 14, 16, 18, 20, 22, 24],
+        },
+        "timestamps": [f"2024-02-{i:02d}" for i in range(1, 9)],
+        "target": "orders",
+    }
+    result = runtime.forecast("theta", payload, horizon=2, evaluate_=False)
+    assert result["target"] == "orders"
+
+
 def test_force_create_backup_failure_preserves_old_model(
     runtime: Runtime, csv_path: Path, tmp_path: Path, monkeypatch
 ):

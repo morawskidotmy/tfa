@@ -119,6 +119,10 @@ def _initial_phi(z: np.ndarray, p: int) -> np.ndarray:
 def _estimate_arma(z: np.ndarray, p: int, q: int, maxiter: int = 250) -> dict:
     """Estimate ARMA(p,q) by conditional sum of squares."""
     n = z.size
+    p = max(0, int(p))
+    q = max(0, int(q))
+    if p + 2 > n:
+        p = max(0, n - 2)
     if p + q + 2 > n:
         q = max(0, n - p - 2)
     c0 = 0.0
@@ -162,6 +166,8 @@ def _estimate_arma(z: np.ndarray, p: int, q: int, maxiter: int = 250) -> dict:
     sigma = math.sqrt(max(sse, 0.0) / dof)
     return {
         "c": c,
+        "p": p,
+        "q": q,
         "phi": np.asarray(phi, float),
         "theta": np.asarray(theta, float),
         "eps": eps,
@@ -242,7 +248,9 @@ class ARIMAEngine(BaseEngine):
         z = (diffed - mu) / sd
         fit_sample = z[-20000:]
         fit = _estimate_arma(fit_sample, p, q)
-        self.p_, self.d_, self.q_ = int(p), int(d), int(q)
+        p = int(fit.get("p", p))
+        q = int(fit.get("q", q))
+        self.p_, self.d_, self.q_ = p, int(d), q
         self.mu_, self.sd_ = mu, sd
         self.c_ = float(fit["c"])
         self.phi_ = np.asarray(fit["phi"], float)

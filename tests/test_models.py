@@ -360,6 +360,19 @@ def test_arima_estimates_ar1():
     assert np.all(np.diff(width) >= -1e-9)
 
 
+def test_arima_short_series_explicit_orders():
+    for p, q, n in ((5, 5, 10), (2, 2, 5)):
+        y = np.arange(n, dtype=float)
+        engine = build_engine("arima", {"p": p, "q": q, "d": 0}).fit(y)
+        forecast = engine.predict(3)
+        assert np.all(np.isfinite(forecast.mean))
+        assert engine.theta_.size == engine.q_
+        assert engine.phi_.size == engine.p_
+        clone = type(engine)(**engine.params)
+        clone.load_state(engine.to_state())
+        np.testing.assert_allclose(clone.predict(3).mean, forecast.mean, rtol=1e-8)
+
+
 def test_arima_auto_orders_on_trend():
     y = np.arange(40, dtype=float) + np.sin(np.arange(40))
     engine = build_engine("arima").fit(y)

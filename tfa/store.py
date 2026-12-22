@@ -345,7 +345,7 @@ class ModelStore:
                 manifest[key] = _jsonable(value)
             if bump_runs:
                 manifest["runs"] = int(manifest.get("runs") or 0) + 1
-            if arrays:
+            if arrays and update_manifest:
                 fd, tmp_name = tempfile.mkstemp(dir=path, prefix=".weights.", suffix=".tmp")
                 try:
                     with os.fdopen(fd, "wb") as handle:
@@ -357,6 +357,8 @@ class ModelStore:
                         os.unlink(tmp_name)
                     raise
                 manifest["state_rev"] = new_rev
+            elif arrays:
+                manifest["state_rev"] = old_state_rev
             try:
                 if update_manifest:
                     manifest["trained_at"] = manifest.get("trained_at") or now_iso()

@@ -239,6 +239,27 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_single_record_json_and_inline_jsonl(tmp_path: Path):
+    one = '{"timestamp": "2024-01-01", "y": 1}'
+    path = tmp_path / "one.json"
+    path.write_text(one, encoding="utf-8")
+    from_file = load_data(path)
+    assert from_file.n == 1
+    assert from_file.targets == ["y"]
+    inline = load_data(one)
+    assert inline.n == 1
+    assert inline.targets == ["y"]
+    scalar_values = load_data(values={"y": 1}, timestamps=["2024-01-01"])
+    assert scalar_values.n == 1
+    assert scalar_values.targets == ["y"]
+
+    jsonl = '{"timestamp": "2024-01-01", "y": 1}\n{"timestamp": "2024-01-02", "y": 2}\n'
+    from_inline = load_data(jsonl)
+    assert from_inline.n == 2
+    assert from_inline.targets == ["y"]
+    assert from_inline.freq == "D"
+
+
 def test_single_column_csv_file_and_inline(tmp_path: Path):
     text = "value\n1\n2\n3\n4\n"
     path = tmp_path / "single.csv"

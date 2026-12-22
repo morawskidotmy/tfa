@@ -462,6 +462,56 @@ def test_remote_create_resolves_relative_train_and_options(live_server, tmp_path
     assert "missing field" in str(exc.value)
 
 
+def test_server_closes_http11_connection_promptly(live_server):
+    import socket
+
+    server, _store, _url = live_server
+    host, port = server.server_address
+    connection = socket.create_connection((host, port), timeout=2)
+    body = b'{"name": "theta"}'
+    connection.sendall(
+        (
+            f"POST /api/pull HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii")
+        + body
+    )
+    chunks = []
+    while True:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    connection.close()
+    response = b"".join(chunks)
+    assert response.startswith(b"HTTP/1.1 200")
+
+
+def test_server_dict_payload_target_is_honored(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    client.train("theta", str(path), target="sales", horizon=2, save=True)
+    result = client.forecast(
+        "theta",
+        {
+            "values": {
+                "sales": [100, 101, 102, 103, 104, 105, 106, 107],
+                "orders": [10, 12, 14, 16, 18, 20, 22, 24],
+            },
+            "timestamps": [f"2024-02-{i:02d}" for i in range(1, 9)],
+            "target": "orders",
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert result["target"] == "orders"
+
+
 def test_server_rejects_oversized_body(live_server):
     server, _store, _url = live_server
     host, port = server.server_address
