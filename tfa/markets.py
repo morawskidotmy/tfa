@@ -1292,6 +1292,8 @@ def _fetch_kalshi(
         frame = _kalshi_trades(
             market.market_ticker, limit=max_points, timeout=timeout, retries=retries
         )
+        if not frame.empty:
+            frame = frame[(frame.index >= start_dt) & (frame.index <= end_dt)]
     if frame.empty:
         raise MarketError(
             f"Kalshi returned no price history for {market.market_ticker!r}. "
@@ -1622,6 +1624,8 @@ def _fetch_kalshi_perps(
     frame = _perp_candle_frame(candles if isinstance(candles, list) else [])
     if frame.empty:
         frame = _kalshi_margin_trades(ticker, limit=max_points, timeout=timeout, retries=retries)
+        if not frame.empty:
+            frame = frame[(frame.index >= start_dt) & (frame.index <= end_dt)]
     if frame.empty:
         raise MarketError(
             f"Kalshi returned no price history for perps market {ticker!r}. "

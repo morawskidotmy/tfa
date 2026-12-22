@@ -288,6 +288,20 @@ def test_datetime_columns_are_not_numeric_targets():
     assert isinstance(values.index, pd.DatetimeIndex)
 
 
+def test_source_key_payloads_and_wrappers(tmp_path: Path):
+    payload = load_data({"source": "sensor-a", "y": [1.0, 2.0, 3.0]})
+    assert payload.targets == ["y"]
+    assert payload.n == 3
+    records = load_data({"source": "sensor-a", "records": [{"y": 1.0}, {"y": 2.0}]})
+    assert records.targets == ["y"]
+    assert records.n == 2
+    path = tmp_path / "wrapped.csv"
+    path.write_text("date,y\n2024-01-01,1\n2024-01-02,2\n", encoding="utf-8")
+    wrapped = load_data({"source": str(path), "target": "y"})
+    assert wrapped.targets == ["y"]
+    assert wrapped.n == 2
+
+
 def test_data_source_errors_are_clean(tmp_path: Path, monkeypatch):
     with pytest.raises(DataError, match="not a file"):
         load_data(tmp_path)

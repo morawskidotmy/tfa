@@ -375,6 +375,12 @@ class Runtime:
         canonical = self.store.find(ref)
         if canonical is not None and not force:
             return self.store.read_manifest(canonical), False
+        try:
+            local = normalize_ref(ref)
+        except StoreError:
+            local = None
+        if local is not None and (self.store.path_for(local) / "manifest.json").is_file():
+            self.store.read_manifest(local)
         entry = self._lookup(ref)
         if entry is None:
             raise self._unknown(ref)
@@ -861,6 +867,8 @@ class Runtime:
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
+        if not fit and len(targets) > 1:
+            raise ModelError("forecast with fit=False requires a single target")
         horizon = _validate_horizon(horizon, manifest.get("horizon"))
 
         results: list[Json] = []

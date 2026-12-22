@@ -1120,6 +1120,53 @@ def test_close_price_accepts_zero_probability():
     assert frame["price"].iloc[0] == 0.0
 
 
+def test_trades_fallback_respects_requested_window(monkeypatch):
+    def kalshi_window_handler(url: str, params: dict):
+        path = urllib.parse.urlparse(url).path
+        if path.endswith("/candlesticks"):
+            return {"candlesticks": []}
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, kalshi_window_handler)
+    frame = markets.fetch(
+        KALSHI_MARKET_URL,
+        start="2024-12-01T12:00:00Z",
+        end="2024-12-02T12:00:00Z",
+    )
+    assert len(frame.frame) == 1
+    assert (
+        pd.Timestamp("2024-12-01T12:00:00Z")
+        <= frame.frame.index[0]
+        <= pd.Timestamp("2024-12-02T12:00:00Z")
+    )
+    with pytest.raises(markets.MarketError, match="no price history"):
+        markets.fetch(
+            KALSHI_MARKET_URL,
+            start="2024-12-03T00:00:00Z",
+            end="2024-12-04T00:00:00Z",
+        )
+
+    def perps_window_handler(url: str, params: dict):
+        path = urllib.parse.urlparse(url).path
+        if path.endswith("/candlesticks") and "/margin/" in path:
+            return {"candlesticks": []}
+        return kalshi_handler(url, params)
+
+    install_http(monkeypatch, perps_window_handler)
+    perps = markets.fetch(
+        KALSHI_PERP_URL,
+        start="2026-12-14T00:00:00Z",
+        end="2026-12-15T00:00:00Z",
+    )
+    assert len(perps.frame) == 2
+    with pytest.raises(markets.MarketError, match="no price history"):
+        markets.fetch(
+            KALSHI_PERP_URL,
+            start="2026-12-15T00:00:00Z",
+            end="2026-12-15T23:00:00Z",
+        )
+
+
 def test_price_to_prob_is_field_aware():
     assert markets._price_to_prob(1, cents=True) == pytest.approx(0.01)
     assert markets._price_to_prob(50, cents=True) == pytest.approx(0.5)

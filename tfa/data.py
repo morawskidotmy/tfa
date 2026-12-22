@@ -512,6 +512,17 @@ def _download(url: str) -> tuple[bytes, str]:
         raise DataError(f"could not download {url}: {reason}") from exc
 
 
+def _is_source_wrapper(source: Any) -> bool:
+    if not isinstance(source, dict) or "source" not in source:
+        return False
+    if not isinstance(source["source"], (str, Path)):
+        return False
+    if any(key in source for key in ("values", "csv", "data", "records")):
+        return False
+    allowed = set(MARKET_OPTION_KEYS) | {"source", "target", "time_column", "freq", "fill"}
+    return set(source).issubset(allowed)
+
+
 def _read_source(
     source: Any,
     delimiter: str | None,
@@ -522,11 +533,7 @@ def _read_source(
         return source.copy(), "dataframe", ".csv"
     if isinstance(source, pd.Series):
         return source.to_frame(name=source.name or "value"), "series", ".csv"
-    if (
-        isinstance(source, dict)
-        and "source" in source
-        and not any(k in source for k in ("values", "csv", "data"))
-    ):
+    if _is_source_wrapper(source):
         inherited = {key: source[key] for key in MARKET_OPTION_KEYS if key in source}
         for key in MARKET_OPTION_KEYS:
             alias = f"market_{key}"
@@ -938,11 +945,7 @@ def load_data(
         "timeout": market_timeout,
         "retries": market_retries,
     }
-    if (
-        isinstance(source, dict)
-        and "source" in source
-        and not any(key in source for key in ("values", "csv", "data"))
-    ):
+    if _is_source_wrapper(source):
         for key in MARKET_OPTION_KEYS:
             alias = f"market_{key}"
             if market_options.get(key) is None:

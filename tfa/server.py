@@ -31,6 +31,7 @@ import time
 import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -363,7 +364,10 @@ class TFAHandler(BaseHTTPRequestHandler):
                     raise ValueError("modelfile text is required")
                 _bool_field(body, "force", False)
                 _bool_field(body, "train", True)
-                self._stream(self._create(body))
+                data = self._data(body)
+                params = _params_field(body)
+                self._validate_source_path(data)
+                self._stream(self._create(body, data, params))
             elif path == "/api/delete":
                 name = self._required(body, "name", "model")
                 self._json({"status": "deleted", "model": self.runtime.delete(name)})
@@ -438,13 +442,38 @@ class TFAHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _reject_stdin(source: Any) -> Any:
-        if source == "-" or (
-            isinstance(source, dict)
-            and source.get("source") == "-"
-            and not any(key in source for key in ("values", "csv", "data"))
+        current = source
+        depth = 0
+        while (
+            isinstance(current, dict)
+            and "source" in current
+            and not any(key in current for key in ("values", "csv", "data"))
+            and depth < 20
         ):
+            current = current["source"]
+            depth += 1
+        if current == "-":
             raise ValueError("stdin source '-' is not supported by the HTTP API")
         return source
+
+    @staticmethod
+    def _validate_source_path(source: Any) -> None:
+        current = source
+        depth = 0
+        while (
+            isinstance(current, dict)
+            and "source" in current
+            and not any(key in current for key in ("values", "csv", "data"))
+            and depth < 20
+        ):
+            current = current["source"]
+            depth += 1
+        if isinstance(current, Path):
+            current = str(current)
+        if isinstance(current, str) and "\n" not in current and "://" not in current:
+            path = Path(current).expanduser()
+            if path.exists() and not path.is_file():
+                raise ValueError(f"data source is not a file: {path}")
 
     def _data(self, body: dict[str, Any]) -> Any:
         if body.get("data") is not None:
@@ -529,7 +558,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             yield {"error": str(exc), "success": False}
 
-    def _create(self, body: dict[str, Any]):
+    def _create(self, body: dict[str, Any], data: Any, params: dict[str, Any] | None):
         name = self._required(body, "name")
         modelfile = body.get("modelfile") or body.get("modelfile_text")
         if not modelfile:
@@ -539,10 +568,10 @@ class TFAHandler(BaseHTTPRequestHandler):
             result = self.runtime.create(
                 name,
                 modelfile,
-                data=self._data(body),
+                data=data,
                 target=body.get("target"),
                 horizon=body.get("horizon"),
-                params=_params_field(body),
+                params=params,
                 force=_bool_field(body, "force", False),
                 train=_bool_field(body, "train", True),
                 base_dir=body.get("base_dir"),

@@ -519,6 +519,36 @@ def test_persisted_market_series_does_not_bypass_saved_target(runtime: Runtime, 
     assert all(value > 2000.0 for value in result["values"])
 
 
+def test_multi_target_no_fit_rejected(runtime: Runtime, tmp_path: Path):
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    runtime.train("theta", str(path), target="sales", horizon=2, save=True)
+    with pytest.raises(RuntimeError, match="single target"):
+        runtime.forecast(
+            "theta",
+            str(path),
+            target="sales,orders",
+            horizon=2,
+            fit=False,
+            evaluate_=False,
+        )
+
+
+def test_corrupt_custom_manifest_reported_by_resolve_and_show(runtime: Runtime):
+    runtime.store.create("custom", "naive")
+    manifest = runtime.store.path_for("custom") / "manifest.json"
+    manifest.write_text("{broken", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt manifest"):
+        runtime.resolve("custom")
+    with pytest.raises(RuntimeError, match="corrupt manifest"):
+        runtime.show("custom")
+    assert runtime.delete("custom") == "custom:latest"
+
+
 def test_dict_payload_multi_and_all_targets(runtime: Runtime):
     payload = {
         "values": {

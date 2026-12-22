@@ -990,6 +990,37 @@ def test_server_rejects_stdin_and_directory_sources(live_server, tmp_path: Path)
     with pytest.raises(ClientError) as exc:
         client.inspect(str(tmp_path))
     assert "400" in str(exc.value)
+    cases = [
+        ("/api/forecast", {"model": "naive", "data": {"source": {"source": "-"}}}),
+        ("/api/inspect", {"data": {"source": {"source": "-"}}}),
+        ("/api/live", {"model": "naive", "source": {"source": {"source": "-"}}}),
+        (
+            "/api/create",
+            {
+                "name": "bad",
+                "modelfile": "FROM theta\n",
+                "data": {"source": {"source": "-"}},
+            },
+        ),
+        (
+            "/api/create",
+            {"name": "bad", "modelfile": "FROM theta\n", "data": str(tmp_path)},
+        ),
+        (
+            "/api/create",
+            {"name": "bad", "modelfile": "FROM theta\n", "params": ["x"]},
+        ),
+    ]
+    for endpoint, payload in cases:
+        request = urllib.request.Request(
+            url + endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400, (endpoint, payload, exc.value.code)
 
 
 def test_duplicate_server_create(live_server):
