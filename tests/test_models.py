@@ -233,6 +233,19 @@ def test_clone_does_not_share_mutable_weights():
     assert ensemble.fitted_[0] != 9999.0
 
 
+def test_mlp_finetune_and_absorb_update_nonnegative_flag():
+    positive = np.arange(30, dtype=float) + 5.0
+    negative = -np.arange(30, dtype=float) - 5.0
+    engine = build_engine("mlp", {"lags": 4, "hidden": "4", "epochs": 4, "seed": 1}).fit(positive)
+    assert engine._nonnegative is True
+    engine.finetune(negative, epochs=2)
+    assert engine._nonnegative is False
+    assert engine.absorb(np.concatenate([negative, [-100.0, -110.0]]))
+    assert engine._nonnegative is False
+    assert engine.absorb(np.concatenate([positive, [100.0, 110.0]]))
+    assert engine._nonnegative is True
+
+
 def test_mlp_finetune_rejects_nan():
     engine = build_engine("mlp", {"epochs": 2, "hidden": "4", "lags": 4}).fit(
         np.arange(20, dtype=float)

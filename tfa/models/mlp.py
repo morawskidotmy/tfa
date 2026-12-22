@@ -193,6 +193,7 @@ class MLPEngine(BaseEngine):
     def finetune(self, y, epochs: int | None = None, lr: float | None = None, **kwargs) -> dict:
         values = _as_series(y)
         self.n_obs_ = int(values.size)
+        self._nonnegative = bool(values.size and np.all(values >= 0))
         self._fit_impl(values, warm_start=True, epochs=epochs, lr=lr)
         self._fitted = True
         resid = values - self.fitted_
@@ -217,6 +218,7 @@ class MLPEngine(BaseEngine):
         values = np.asarray(y, float).reshape(-1)
         if values.size < self.lags_:
             return False
+        self._nonnegative = bool(values.size and np.all(values >= 0))
         self.history_ = values[-self.lags_ :].copy()
         self.n_obs_ = int(values.size)
         return True

@@ -123,6 +123,15 @@ class LiveOptions:
             self.lr = _live_number(self.lr, "lr", positive=True)
             if self.lr > 10:
                 raise ValueError("lr must be <= 10")
+        if self.fill not in {"interpolate", "ffill", "drop", "zero", "none"}:
+            raise ValueError("fill must be one of: interpolate, ffill, drop, zero, none")
+        if self.emit not in {"change", "always"}:
+            raise ValueError("emit must be 'change' or 'always'")
+        if self.market_series is not None:
+            series = str(self.market_series).lower()
+            if series not in {"price", "volume", "open_interest"}:
+                raise ValueError("market_series must be one of: price, volume, open_interest")
+            self.market_series = series
 
 
 class FeedbackTracker:

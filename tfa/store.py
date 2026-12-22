@@ -369,7 +369,7 @@ class ModelStore:
                     with suppress(OSError):
                         (path / new_rev).unlink()
                 raise
-            if new_rev is not None:
+            if update_manifest and new_rev is not None:
                 legacy_tmp = path / f".weights-legacy-{uuid.uuid4().hex}.tmp"
                 try:
                     try:
@@ -380,21 +380,21 @@ class ModelStore:
                 except OSError:
                     with suppress(OSError):
                         legacy_tmp.unlink()
-                    raise
-            stale: set[str] = set()
-            if isinstance(old_state_rev, str) and old_state_rev != new_rev:
-                stale.add(old_state_rev)
-            if isinstance(old_state_file, str) and old_state_file not in {
-                manifest.get("state_file"),
-                new_rev,
-            }:
-                stale.add(old_state_file)
-            if not arrays and manifest.get("state_file") is None:
-                stale.add("weights.npz")
-            for name in stale:
-                if Path(name).name == name and name not in {".", ".."}:
-                    with suppress(OSError):
-                        (path / name).unlink()
+            if update_manifest:
+                stale: set[str] = set()
+                if isinstance(old_state_rev, str) and old_state_rev != new_rev:
+                    stale.add(old_state_rev)
+                if isinstance(old_state_file, str) and old_state_file not in {
+                    manifest.get("state_file"),
+                    new_rev,
+                }:
+                    stale.add(old_state_file)
+                if not arrays and manifest.get("state_file") is None:
+                    stale.add("weights.npz")
+                for name in stale:
+                    if Path(name).name == name and name not in {".", ".."}:
+                        with suppress(OSError):
+                            (path / name).unlink()
             return manifest
 
     def load_engine(self, ref: str, params: dict[str, Any] | None = None):
@@ -430,7 +430,7 @@ class ModelStore:
                 if state_rev is not None
                 else legacy_weights
             )
-            if legacy_weights is not None and not legacy_weights.is_file():
+            if legacy_weights is not None and state_rev is None and not legacy_weights.is_file():
                 raise StoreError(f"weights file {state_file!r} is missing for {resolved}")
             if active_weights is not None:
                 if not active_weights.is_file():

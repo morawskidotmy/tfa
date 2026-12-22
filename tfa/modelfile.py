@@ -47,6 +47,13 @@ DIRECTIVES = {
 }
 
 
+def _unquote(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1]
+    return text
+
+
 def _parse_value(text: str):
     text = text.strip()
     if not text:
@@ -100,10 +107,11 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
         rest = parts[1].strip() if len(parts) > 1 else ""
         if directive not in DIRECTIVES:
             raise ModelfileError(f"line {number}: unknown directive {parts[0]!r}")
+        value_text = _unquote(rest)
         if directive == "FROM":
-            if not rest:
+            if not value_text:
                 raise ModelfileError(f"line {number}: FROM needs a base model")
-            model.base = rest
+            model.base = value_text
             seen_from = True
         elif directive in {"PARAM", "PARAMETER"}:
             if "=" in rest:
@@ -118,32 +126,32 @@ def parse(text: str, base_dir: Path | str | None = None) -> Modelfile:
                 raise ModelfileError(f"line {number}: PARAM needs a name")
             model.params[key] = _parse_value(value)
         elif directive == "TARGET":
-            model.target = rest or None
+            model.target = value_text or None
         elif directive == "HORIZON":
             try:
-                model.horizon = int(rest)
+                model.horizon = int(value_text)
             except ValueError:
                 raise ModelfileError(f"line {number}: HORIZON must be an integer") from None
             if model.horizon <= 0:
                 raise ModelfileError(f"line {number}: HORIZON must be positive")
         elif directive == "FREQ":
-            model.freq = rest or None
+            model.freq = value_text or None
         elif directive in {"TRAIN", "DATA"}:
-            if not rest:
+            if not value_text:
                 raise ModelfileError(f"line {number}: {directive} needs a path or URL")
-            if "://" in rest:
-                model.train = rest
+            if "://" in value_text:
+                model.train = value_text
             else:
-                path = Path(rest).expanduser()
+                path = Path(value_text).expanduser()
                 if not path.is_absolute():
                     path = (base_dir / path).expanduser()
                 model.train = str(path.resolve())
         elif directive == "FILL":
-            if rest not in {"interpolate", "ffill", "drop", "zero", "none"}:
+            if value_text not in {"interpolate", "ffill", "drop", "zero", "none"}:
                 raise ModelfileError(
                     f"line {number}: FILL must be interpolate|ffill|drop|zero|none"
                 )
-            model.fill = rest
+            model.fill = value_text
     if not seen_from or not model.base:
         raise ModelfileError("Modelfile is missing a FROM directive")
     return model

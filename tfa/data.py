@@ -346,19 +346,27 @@ def _pick_target(frame: pd.DataFrame, explicit: str | None) -> list[str]:
 
 
 def _read_csv_text(text: str, delimiter: str | None = None) -> pd.DataFrame:
-    sep = delimiter or None
+    if delimiter:
+        separators: list[str | None] = [delimiter]
+    else:
+        first_line = text.splitlines()[0] if text.splitlines() else ""
+        if any(char in first_line for char in ",\t;|"):
+            separators = [None, ",", "\t", ";", "|"]
+        else:
+            separators = [","]
     last_error: Exception | None = None
-    for engine in ("python", "c"):
-        try:
-            return pd.read_csv(
-                io.StringIO(text),
-                sep=sep,
-                engine=engine,
-                skipinitialspace=True,
-                on_bad_lines="skip" if engine == "python" else "warn",
-            )
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
+    for sep in separators:
+        for engine in ("python", "c"):
+            try:
+                return pd.read_csv(
+                    io.StringIO(text),
+                    sep=sep,
+                    engine=engine,
+                    skipinitialspace=True,
+                    on_bad_lines="skip" if engine == "python" else "warn",
+                )
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
     raise DataError(f"could not parse CSV: {last_error}")
 
 
@@ -529,13 +537,9 @@ def _read_source(
         stripped = source.lstrip()
         if stripped.startswith(("{", "[")):
             return _read_text(source, ".json", delimiter), "inline", ".json"
-        if "," in source or "\t" in source:
-            suffix = (
-                ".tsv"
-                if "\t" in source.splitlines()[0] and "," not in source.splitlines()[0]
-                else ".csv"
-            )
-            return _read_text(source, suffix, delimiter), "inline", suffix
+        first_line = source.splitlines()[0]
+        suffix = ".tsv" if "\t" in first_line and "," not in first_line else ".csv"
+        return _read_text(source, suffix, delimiter), "inline", suffix
     stripped = source.lstrip()
     if stripped.startswith(("{", "[")) and len(stripped) > 2:
         return _read_text(source, ".json", delimiter), "inline", ".json"

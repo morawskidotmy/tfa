@@ -140,9 +140,16 @@ def test_missing_weights_and_unsafe_state_file_rejected(store: ModelStore, seaso
     engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
     store.create("theta", "theta", engine.params)
     store.save_engine("theta", engine)
-    (store.path_for("theta") / "weights.npz").unlink()
+    manifest = store.read_manifest("theta")
+    assert manifest["state_rev"]
+    (store.path_for("theta") / manifest["state_rev"]).unlink()
     with pytest.raises(StoreError, match="missing"):
         store.load_engine("theta")
+
+    store.save_engine("theta", engine)
+    (store.path_for("theta") / "weights.npz").unlink()
+    loaded, _ = store.load_engine("theta")
+    assert loaded.is_fitted
 
     store.create("unsafe", "theta")
     manifest = store.read_manifest("unsafe")
@@ -257,6 +264,37 @@ def test_save_engine_keeps_old_pair_visible_during_manifest_write(
     assert len(revisions) == 1
     assert revisions[0].name == manifest["state_rev"]
     assert (store.path_for("theta") / "weights.npz").is_file()
+
+
+def test_save_engine_legacy_failure_and_update_manifest_false(
+    store: ModelStore, seasonal_y: np.ndarray, monkeypatch
+):
+    first = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
+    second = build_engine("theta", {"seasonality": 12}).fit(seasonal_y + 100)
+    store.create("theta", "theta", first.params)
+    store.save_engine("theta", first)
+    expected_first = first.predict(5).mean
+    expected_second = second.predict(5).mean
+    path = store.path_for("theta")
+
+    (path / "weights.npz").unlink()
+    monkeypatch.setattr(
+        "tfa.store.os.link", lambda *a, **k: (_ for _ in ()).throw(OSError("no link"))
+    )
+    monkeypatch.setattr(
+        "tfa.store.shutil.copyfile", lambda *a, **k: (_ for _ in ()).throw(OSError("no copy"))
+    )
+    store.save_engine("theta", second)
+    loaded, manifest = store.load_engine("theta")
+    assert not (path / "weights.npz").exists()
+    assert manifest["state_rev"]
+    np.testing.assert_allclose(loaded.predict(5).mean, expected_second, rtol=1e-8)
+
+    monkeypatch.undo()
+    store.save_engine("theta", first)
+    store.save_engine("theta", second, update_manifest=False)
+    loaded, _ = store.load_engine("theta")
+    np.testing.assert_allclose(loaded.predict(5).mean, expected_first, rtol=1e-8)
 
 
 def test_concurrent_save_and_load_are_consistent(store: ModelStore, seasonal_y: np.ndarray):

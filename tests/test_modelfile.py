@@ -44,6 +44,17 @@ def test_parse_full_modelfile(tmp_path: Path):
     assert model.fill == "interpolate"
 
 
+def test_quoted_directives_are_unquoted():
+    model = parse('FROM "theta"\nTARGET "sales"\nFREQ "h"\nFILL "ffill"\n')
+    assert model.base == "theta"
+    assert model.target == "sales"
+    assert model.freq == "h"
+    assert model.fill == "ffill"
+    model = parse("FROM 'theta'\nTARGET 'sales'\n")
+    assert model.base == "theta"
+    assert model.target == "sales"
+
+
 def test_parse_relative_train_is_resolved_against_modelfile(tmp_path: Path):
     recipe = tmp_path / "recipes" / "m"
     recipe.parent.mkdir()

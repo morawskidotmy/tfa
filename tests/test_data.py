@@ -239,6 +239,19 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_single_column_csv_file_and_inline(tmp_path: Path):
+    text = "value\n1\n2\n3\n4\n"
+    path = tmp_path / "single.csv"
+    path.write_text(text, encoding="utf-8")
+    from_file = load_data(path)
+    assert from_file.targets == ["value"]
+    assert from_file.n == 4
+    assert isinstance(from_file.index, pd.RangeIndex)
+    inline = load_data(text)
+    assert inline.targets == ["value"]
+    assert inline.values().tolist() == [1.0, 2.0, 3.0, 4.0]
+
+
 def test_target_all_is_case_insensitive():
     frame = pd.DataFrame(
         {
