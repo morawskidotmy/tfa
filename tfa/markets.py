@@ -448,7 +448,7 @@ def _error_text(body: str) -> str:
         return ""
     try:
         payload = json.loads(body)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         return body.strip()[:300]
     if isinstance(payload, dict):
         for key in ("error", "message", "detail", "error_message"):
@@ -504,7 +504,7 @@ def _get_json(
                 return {}
             try:
                 return json.loads(text)
-            except (json.JSONDecodeError, RecursionError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise MarketError(
                     f"{service} API returned invalid JSON for {_short_url(url)}: {text[:200]!r}"
                 ) from exc
@@ -705,7 +705,7 @@ def _as_list(value: Any) -> list[Any]:
             return []
         try:
             parsed = json.loads(text)
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             return [piece.strip() for piece in text.split(",") if piece.strip()]
         return parsed if isinstance(parsed, list) else [parsed]
     return [value]

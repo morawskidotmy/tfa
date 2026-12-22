@@ -381,6 +381,21 @@ class TFAHandler(BaseHTTPRequestHandler):
                 _bool_field(body, "train", True)
                 data = self._data(body)
                 params = _params_field(body)
+                base_dir = body.get("base_dir")
+                if (
+                    isinstance(data, str)
+                    and data != "-"
+                    and "\n" not in data
+                    and "://" not in data
+                    and not data.lstrip().startswith(("{", "["))
+                ):
+                    try:
+                        path = Path(data).expanduser()
+                        if not path.is_absolute() and base_dir:
+                            path = Path(base_dir).expanduser() / path
+                        data = str(path.resolve())
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        raise ValueError(f"invalid data path: {exc}") from exc
                 self._validate_source_path(data, require_exists=True)
                 self._stream(self._create(body, data, params))
             elif path == "/api/delete":
@@ -472,8 +487,12 @@ class TFAHandler(BaseHTTPRequestHandler):
             and "://" not in current
             and not current.lstrip().startswith(("{", "["))
         ):
-            path = Path(current).expanduser()
-            if path.exists():
+            try:
+                path = Path(current).expanduser()
+                exists = path.exists()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(f"invalid data path {current!r}: {exc}") from exc
+            if exists:
                 if not path.is_file():
                     raise ValueError(f"data source is not a file: {path}")
             elif require_exists:

@@ -179,7 +179,7 @@ class ModelStore:
                 return candidate
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
                 raw = None
             if isinstance(raw, dict):
                 raw_name = raw.get("name")
@@ -210,7 +210,7 @@ class ModelStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
                 continue
             if not isinstance(data, dict):
                 continue
@@ -237,7 +237,7 @@ class ModelStore:
             raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise StoreError(f"corrupt manifest for {ref}: expected a JSON object")

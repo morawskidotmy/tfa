@@ -189,6 +189,24 @@ def test_manifest_field_type_validation(store: ModelStore, seasonal_y: np.ndarra
             store.read_manifest("theta")
 
 
+def test_manifest_json_value_and_recursion_errors(store: ModelStore, monkeypatch):
+    store.create("theta", "naive")
+    manifest = store.path_for("theta") / "manifest.json"
+    manifest.write_text('{"name": "theta:latest", "x": ' + "9" * 5000 + "}", encoding="utf-8")
+    assert store.list() == []
+    with pytest.raises(StoreError, match="corrupt"):
+        store.read_manifest("theta")
+    assert store.find("theta") is None
+    manifest.write_text('{"name": "theta:latest"}', encoding="utf-8")
+    monkeypatch.setattr(
+        "tfa.store.json.loads",
+        lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep")),
+    )
+    assert store.list() == []
+    with pytest.raises(StoreError, match="corrupt"):
+        store.read_manifest("theta")
+
+
 def test_corrupt_weights_raise_store_error(store: ModelStore, seasonal_y: np.ndarray):
     engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
     store.create("theta", "theta", engine.params)

@@ -459,7 +459,7 @@ class LiveRunner:
                 stamp = (stat.st_mtime_ns, stat.st_size)
                 if self._file_stamp == stamp and self._series is not None:
                     return self._series
-            except (OSError, TypeError):
+            except (OSError, TypeError, RuntimeError, ValueError):
                 pass
         source = self.runtime._with_manifest_market_options(source, self.options.model)
         target = self.options.target
@@ -932,6 +932,11 @@ class LiveRunner:
                             elif str(target_name).lower() in by_lower:
                                 updated_targets.append(by_lower[str(target_name).lower()])
                         self._market_targets = updated_targets
+                    if not np.all(np.isfinite(snapshot.values(self._target))):
+                        raise DataError(
+                            f"target {self._target!r} contains missing or non-finite values; "
+                            "choose a fill policy other than 'none'"
+                        )
                 except Exception as exc:  # noqa: BLE001 - partial writes happen
                     self._file_stamp = None
                     self._emit(

@@ -207,13 +207,17 @@ class EnsembleEngine(BaseEngine):
 
     def absorb(self, y) -> bool:
         values = np.asarray(y, float).reshape(-1)
-        updated = True
-        for engine in getattr(self, "engines_", []):
-            if not engine.absorb(values):
-                updated = False
+        engines = list(getattr(self, "engines_", []))
+        if not engines:
+            return False
+        clones = [engine.clone() for engine in engines]
+        for clone in clones:
+            if not clone.absorb(values):
+                return False
+        self.engines_ = clones
         self.n_obs_ = int(values.size)
         self._refresh_nonnegative(values)
-        return updated
+        return True
 
     # -- nested persistence -------------------------------------------------
     def to_state(self) -> dict[str, Any]:

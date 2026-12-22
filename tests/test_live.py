@@ -1016,6 +1016,35 @@ def test_live_nested_market_wrapper_keeps_candidates(runtime, monkeypatch):
     assert len(initial["market_items"]) == 3
 
 
+def test_live_update_rejects_non_finite_target_without_forecast(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 30)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.4,
+        fill="none",
+    )
+    events: list[dict] = []
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "ready":
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write("2026-01-02 06:00:00,\n")
+
+    LiveRunner(runtime, options).run(callback)
+    assert any(event.get("event") == "error" and event.get("stage") == "load" for event in events)
+    forecast_events = [event for event in events if event.get("event") == "forecast"]
+    assert len(forecast_events) == 1
+    assert events[-1]["event"] == "stopped"
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

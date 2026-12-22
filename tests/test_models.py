@@ -493,6 +493,24 @@ def test_mlp_seed_is_deterministic(seasonal_y: np.ndarray):
     np.testing.assert_allclose(a.predict(6).mean, b.predict(6).mean, rtol=1e-10)
 
 
+def test_ensemble_absorb_is_atomic():
+    y = np.arange(40, dtype=float) + 10.0
+    extended = np.concatenate([y, [-1.0, -2.0]])
+    mixed = build_engine("ensemble", {"candidates": "naive,theta", "seasonality": 1}).fit(y)
+    naive_before = mixed.engines_[0].last_
+    prediction_before = mixed.predict(2).mean.copy()
+    assert mixed.absorb(extended) is False
+    assert mixed.engines_[0].last_ == naive_before
+    assert mixed.n_obs_ == 40
+    np.testing.assert_allclose(mixed.predict(2).mean, prediction_before)
+
+    supported = build_engine("ensemble", {"candidates": "naive,mean", "seasonality": 1}).fit(y)
+    assert supported.absorb(extended) is True
+    assert supported.n_obs_ == 42
+    assert supported.engines_[0].last_ == pytest.approx(-2.0)
+    assert supported._nonnegative is False
+
+
 def test_ensemble_raises_when_all_candidates_fail():
     class Failing(BaseEngine):
         name = "failing"

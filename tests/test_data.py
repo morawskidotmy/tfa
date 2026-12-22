@@ -334,6 +334,13 @@ def test_market_default_fill_is_ffill_and_used_by_resample():
     assert series.frame["price"].iloc[2] == pytest.approx(0.4)
 
 
+def test_invalid_path_expansion_and_huge_json_int():
+    with pytest.raises(DataError, match="invalid data path"):
+        load_data("~nosuchuser_tfa_xyz/a.csv")
+    with pytest.raises(DataError, match="invalid JSON"):
+        load_data('{"y": ' + "9" * 5000 + "}")
+
+
 def test_json_recursion_errors_become_data_errors(tmp_path: Path, monkeypatch):
     import tfa.data as data_module
 

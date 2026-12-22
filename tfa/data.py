@@ -377,12 +377,12 @@ def _read_csv_text(text: str, delimiter: str | None = None) -> pd.DataFrame:
 def _read_json_text(text: str) -> pd.DataFrame:
     try:
         payload = json.loads(text)
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if len(lines) > 1:
             try:
                 records = [json.loads(line) for line in lines]
-            except (json.JSONDecodeError, RecursionError):
+            except (ValueError, RecursionError):
                 records = []
             if records and all(isinstance(record, dict) for record in records):
                 return _payload_frame(records)
@@ -398,7 +398,7 @@ def _read_jsonl_text(text: str) -> pd.DataFrame:
             continue
         try:
             records.append(json.loads(line))
-        except (json.JSONDecodeError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise DataError(f"invalid JSONL: {exc}") from exc
     if not records:
         raise DataError("empty JSONL payload")
@@ -598,6 +598,13 @@ def unwrap_source(source: Any) -> Any:
     return current
 
 
+def _expand_path(source: Any) -> Path:
+    try:
+        return Path(source).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DataError(f"invalid data path {source!r}: {exc}") from exc
+
+
 def _read_source(
     source: Any,
     delimiter: str | None,
@@ -656,16 +663,21 @@ def _read_source(
     if stripped.startswith(("{", "[")) and len(stripped) > 2:
         return _read_text(source, ".json", delimiter), "inline", ".json"
 
-    path = Path(source).expanduser()
-    if not path.exists():
+    path = _expand_path(source)
+    try:
+        exists = path.exists()
+        is_file = path.is_file() if exists else False
+        resolved = str(path.resolve()) if exists else str(path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DataError(f"invalid data path {path}: {exc}") from exc
+    if not exists:
         raise DataError(
             f"data source not found: {path}\n"
             f"Tip: pass a CSV/JSON file, a URL, or inline CSV via --data"
         )
-    if not path.is_file():
+    if not is_file:
         raise DataError(f"data source is not a file: {path}")
     suffix = path.suffix.lower()
-    resolved = str(path.resolve())
     if suffix in {".parquet", ".pq"}:
         try:
             return pd.read_parquet(path), resolved, suffix

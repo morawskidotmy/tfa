@@ -184,8 +184,11 @@ def _client_source(source: Any) -> Any:
         or markets.is_market_url(source)
     ):
         return source
-    path = Path(source).expanduser()
-    return str(path.resolve())
+    try:
+        path = Path(source).expanduser()
+        return str(path.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return source
 
 
 def _client_data(source: Any, args: argparse.Namespace) -> Any:
@@ -373,7 +376,10 @@ def cmd_train(args, client: Client | None, runtime: Runtime | None) -> int:
 
 
 def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
-    path = Path(args.file).expanduser().resolve()
+    try:
+        path = Path(args.file).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"invalid Modelfile path {args.file!r}: {exc}") from exc
     if not path.is_file():
         raise FileNotFoundError(f"Modelfile not found: {path}")
     text = path.read_text(encoding="utf-8")

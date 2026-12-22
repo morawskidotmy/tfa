@@ -107,11 +107,11 @@ def _persisted_source(source: Any) -> str:
         return source
     if source in {"inline", "stdin", "dataframe", "series"}:
         return ""
-    path = Path(source).expanduser()
     try:
+        path = Path(source).expanduser()
         if path.exists():
             return str(path.resolve())
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return ""
     return str(path) if path.is_absolute() else ""
 
@@ -634,9 +634,12 @@ class Runtime:
             and "://" not in effective_data
             and not effective_data.lstrip().startswith(("{", "["))
         ):
-            candidate = Path(effective_data).expanduser()
-            if not candidate.is_absolute() and base_dir:
-                effective_data = str((Path(base_dir).expanduser() / candidate).resolve())
+            try:
+                candidate = Path(effective_data).expanduser()
+                if not candidate.is_absolute() and base_dir:
+                    effective_data = str((Path(base_dir).expanduser() / candidate).resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise DataError(f"invalid data path {effective_data!r}: {exc}") from exc
         name = normalize_ref(name)
         with self._name_lock(name):
             return self._create_locked(

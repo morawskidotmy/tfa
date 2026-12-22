@@ -1153,6 +1153,54 @@ def test_deep_payload_rejected(live_server):
     assert exc.value.code == 400
 
 
+def test_create_resolves_data_relative_to_base_dir(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    data = tmp_path / "data.csv"
+    data.write_text(
+        "date,y\n" + "".join(f"2024-01-{i:02d},{i}\n" for i in range(1, 20)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    events = list(
+        client.create(
+            "relbase",
+            "FROM theta\nTARGET y\nHORIZON 2\n",
+            data="data.csv",
+            base_dir=str(tmp_path),
+            train=True,
+        )
+    )
+    assert any(event.get("success") for event in events)
+    assert client.show("relbase")["manifest"]["state_file"] == "weights.npz"
+
+
+def test_path_expansion_errors_return_400(live_server):
+    _server, _store, url = live_server
+    bad = "~nosuchuser_tfa_xyz/a.csv"
+    for endpoint, payload in (
+        ("/api/forecast", {"model": "naive", "source": bad}),
+        ("/api/live", {"model": "naive", "source": bad}),
+        ("/api/create", {"name": "bad", "modelfile": "FROM theta\n", "data": bad}),
+    ):
+        request = urllib.request.Request(
+            url + endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400, (endpoint, exc.value.code)
+
+
+def test_tags_survive_corrupt_manifest_json(live_server):
+    _server, store, url = live_server
+    store.create("theta", "naive")
+    manifest = store.path_for("theta") / "manifest.json"
+    manifest.write_text('{"name": "theta:latest", "x": ' + "9" * 5000 + "}", encoding="utf-8")
+    assert Client(url).tags() == []
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

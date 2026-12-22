@@ -1014,6 +1014,29 @@ def test_market_json_recursion_errors_become_market_errors(monkeypatch):
     assert markets._error_text('{"a": 1}') == '{"a": 1}'
 
 
+def test_market_json_huge_int_becomes_market_error(monkeypatch):
+    class Response:
+        def __init__(self):
+            self.sent = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            if self.sent:
+                return b""
+            self.sent = True
+            return b'{"y": ' + b"9" * 5000 + b"}"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout=None: Response())
+    with pytest.raises(markets.MarketError, match="invalid JSON"):
+        markets._get_json("https://example.com/api", retries=0, service="Kalshi")
+    assert markets._error_text('{"y": ' + "9" * 5000 + "}").startswith('{"y"')
+
+
 def test_http_error_is_reported(monkeypatch):
     def fake_urlopen(request, timeout=None):
         raise urllib.error.HTTPError(
