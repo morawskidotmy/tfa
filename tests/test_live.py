@@ -810,6 +810,79 @@ def test_live_market_target_price_and_series_override(runtime):
     assert initial["values"] == pytest.approx([2200.0, 2200.0])
 
 
+def test_live_runner_uses_saved_target_on_supplied_source(runtime, tmp_path: Path):
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    runtime.train("theta", str(path), target="orders", horizon=2, save=True)
+    events: list[dict] = []
+    options = LiveOptions(
+        model="theta",
+        source=str(path),
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "orders"
+
+
+def test_live_runner_survives_target_rename_and_missing_column(runtime, tmp_path: Path):
+    path = tmp_path / "live.csv"
+    _write_live_csv(path, 30)
+    options = LiveOptions(
+        model="naive",
+        source=str(path),
+        target="sales",
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.4,
+    )
+    events: list[dict] = []
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "ready":
+            frame = pd.read_csv(path)
+            frame = frame.rename(columns={"sales": "SALES"})
+            frame.to_csv(path, index=False)
+
+    runner = LiveRunner(runtime, options)
+    runner.run(callback)
+    assert (
+        any(event.get("event") == "error" and event.get("stage") == "load" for event in events)
+        is False
+    )
+    updates = [
+        e
+        for e in events
+        if e.get("event") == "forecast" and e.get("reason") in {"update", "revision"}
+    ]
+    assert updates and updates[-1]["target"] == "SALES"
+
+    events.clear()
+
+    def break_column(event: dict) -> None:
+        events.append(event)
+        if event.get("event") == "ready":
+            frame = pd.read_csv(path)
+            frame = frame.rename(columns={"SALES": "other"})
+            frame.to_csv(path, index=False)
+
+    runner = LiveRunner(runtime, options)
+    runner.run(break_column)
+    assert any(event.get("event") == "error" and event.get("stage") == "load" for event in events)
+    assert events[-1]["event"] == "stopped"
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

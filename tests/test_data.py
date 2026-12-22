@@ -239,6 +239,26 @@ def test_missing_values_never_backfilled_from_future(tmp_path: Path):
     assert series.frame["b"].tolist() == [0.5, 0.6]
 
 
+def test_datetime_columns_are_not_numeric_targets():
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=5, freq="D"),
+            "timestamp": pd.date_range("2024-02-01", periods=5, freq="D"),
+            "a": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    series = load_data(frame)
+    assert series.targets == ["a"]
+    with pytest.raises(DataError, match="not numeric"):
+        load_data(frame, target="timestamp")
+    values = load_data(
+        values=[1.0, 2.0, 3.0],
+        timestamps=pd.Series(pd.date_range("2024-01-01", periods=3, freq="D")),
+    )
+    assert values.n == 3
+    assert isinstance(values.index, pd.DatetimeIndex)
+
+
 def test_single_record_json_and_inline_jsonl(tmp_path: Path):
     one = '{"timestamp": "2024-01-01", "y": 1}'
     path = tmp_path / "one.json"

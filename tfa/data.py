@@ -301,6 +301,8 @@ def _parse_times(series: pd.Series) -> pd.Series | None:
 def _numeric(series: pd.Series) -> pd.Series:
     if pd.api.types.is_bool_dtype(series):
         return series.astype(float)
+    if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_timedelta64_dtype(series):
+        return pd.Series(np.nan, index=series.index, dtype=float)
     return pd.to_numeric(series, errors="coerce")
 
 
@@ -430,7 +432,7 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                 )
                 frame = pd.DataFrame([values]) if scalar_dict else pd.DataFrame(values)
                 if timestamps is not None:
-                    if isinstance(timestamps, (list, tuple, pd.Index, np.ndarray)):
+                    if isinstance(timestamps, (list, tuple, pd.Index, pd.Series, np.ndarray)):
                         stamps = list(timestamps)
                     else:
                         stamps = [timestamps]
@@ -446,7 +448,7 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
                 return frame
             frame = pd.DataFrame({target_name: list(values)})
             if timestamps is not None:
-                if isinstance(timestamps, (list, tuple, pd.Index, np.ndarray)):
+                if isinstance(timestamps, (list, tuple, pd.Index, pd.Series, np.ndarray)):
                     stamps = list(timestamps)
                 else:
                     stamps = [timestamps]

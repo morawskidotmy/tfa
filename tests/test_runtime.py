@@ -570,6 +570,29 @@ def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):
     assert not any("effectively resolved" in warning for warning in result["warnings"])
 
 
+def test_unselected_missing_column_does_not_block_target(runtime: Runtime):
+    index = pd.date_range("2024-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "sales": np.arange(12, dtype=float) + 10.0,
+            "other": [1.0] * 10 + [np.nan, np.nan],
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=["sales", "other"],
+        freq="D",
+        source="memory",
+    )
+    result = runtime.forecast("theta", series, target="sales", horizon=2, evaluate_=False)
+    assert result["target"] == "sales"
+    with pytest.raises(DataError, match="missing or non-finite"):
+        runtime.forecast("theta", series, target="other", horizon=2, evaluate_=False)
+    trained = runtime.train("theta", series, target="sales", horizon=2, save=False)
+    assert trained["target"] == "sales"
+
+
 def test_forecast_fill_none_rejects_missing_values(runtime: Runtime, tmp_path: Path):
     path = tmp_path / "missing.csv"
     path.write_text("date,sales\n2024-01-01,1\n2024-01-02,\n2024-01-03,3\n", encoding="utf-8")

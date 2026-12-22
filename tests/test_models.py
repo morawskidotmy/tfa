@@ -403,6 +403,22 @@ def test_sarima_recursive_seasonal_forecast_beyond_one_season():
     assert fc[-1] > fc[m - 1] + 2.0
 
 
+def test_sarima_seasonal_sigma_waits_for_second_season():
+    from tfa.models.arima import ARIMAEngine
+
+    m = 4
+    rng = np.random.default_rng(4)
+    y = np.array([0.0, 10.0, 0.0, 10.0] * 10, dtype=float) + rng.normal(0, 1.0, 40)
+    engine = build_engine(
+        "sarima", {"seasonality": m, "p": 0, "d": 0, "q": 0, "seasonal_d": 1}
+    ).fit(y)
+    assert engine.seasonal_sd_ > 0
+    base = ARIMAEngine._sigma(engine, 2 * m)
+    sigma = engine._sigma(2 * m)
+    np.testing.assert_allclose(sigma[:m], base[:m])
+    assert sigma[m] > base[m]
+
+
 def test_sarima_rejects_disabled_seasonal_difference(seasonal_y: np.ndarray):
     engine = build_engine("sarima", {"seasonality": 12, "seasonal_d": 0})
     with pytest.raises(ModelError, match="seasonal_d"):

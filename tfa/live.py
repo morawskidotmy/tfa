@@ -310,7 +310,12 @@ class FeedbackTracker:
 
 def _signature(frame: pd.DataFrame) -> str:
     hashed = pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype=np.uint64)
-    return hashlib.sha1(hashed.tobytes(), usedforsecurity=False).hexdigest()
+    columns = "\x1f".join(str(column) for column in frame.columns).encode("utf-8")
+    digest = hashlib.sha1(usedforsecurity=False)
+    digest.update(columns)
+    digest.update(b"\x1e")
+    digest.update(hashed.tobytes())
+    return digest.hexdigest()
 
 
 def _is_market_source(source: Any) -> bool:
@@ -406,20 +411,29 @@ class LiveRunner:
             # Market frames keep every numeric column; the explicit target is
             # selected after loading (candidate columns for event URLs).
             target = "all"
-        series = load_data(
-            source,
-            target=target,
-            fill=self.options.fill,
-            freq=self.options.freq,
-            time_column=self.options.time_column,
-            market_series=self.options.market_series,
-            market_limit=self.options.market_limit,
-            market_start=self.options.market_start,
-            market_end=self.options.market_end,
-            market_interval=self.options.market_interval,
-            market_outcome=self.options.market_outcome,
-            market_candidates=self.options.market_candidates,
-        )
+        load_kwargs = {
+            "fill": self.options.fill,
+            "freq": self.options.freq,
+            "time_column": self.options.time_column,
+            "market_series": self.options.market_series,
+            "market_limit": self.options.market_limit,
+            "market_start": self.options.market_start,
+            "market_end": self.options.market_end,
+            "market_interval": self.options.market_interval,
+            "market_outcome": self.options.market_outcome,
+            "market_candidates": self.options.market_candidates,
+        }
+        series = None
+        if target is None:
+            hint = self.runtime._manifest_target_hint(self.options.model)
+            if hint:
+                try:
+                    series = load_data(source, target=hint, **load_kwargs)
+                except DataError as exc:
+                    if "target column" not in str(exc):
+                        raise
+        if series is None:
+            series = load_data(source, target=target, **load_kwargs)
         if stamp is not None:
             self._file_stamp = stamp
         return series
@@ -830,7 +844,30 @@ class LiveRunner:
                     break
                 try:
                     snapshot = self._load()
+                    if self._target not in snapshot.frame.columns:
+                        matches = [
+                            col
+                            for col in snapshot.frame.columns
+                            if str(col).lower() == str(self._target).lower()
+                        ]
+                        if matches:
+                            self._target = matches[0]
+                        else:
+                            raise DataError(
+                                f"target {self._target!r} missing from source; "
+                                f"available: {list(snapshot.frame.columns)}"
+                            )
+                    if self._market_targets:
+                        by_lower = {str(col).lower(): col for col in snapshot.frame.columns}
+                        updated_targets = []
+                        for target_name in self._market_targets:
+                            if target_name in snapshot.frame.columns:
+                                updated_targets.append(target_name)
+                            elif str(target_name).lower() in by_lower:
+                                updated_targets.append(by_lower[str(target_name).lower()])
+                        self._market_targets = updated_targets
                 except Exception as exc:  # noqa: BLE001 - partial writes happen
+                    self._file_stamp = None
                     self._emit(
                         {
                             "event": "error",

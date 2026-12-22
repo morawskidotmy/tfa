@@ -877,6 +877,22 @@ def test_mixed_case_target_and_values_time_column(live_server, csv_path: Path):
     assert "2026-01-05" in str(stamped["forecast"][0]["timestamp"])
 
 
+def test_delete_unknown_endpoint_does_not_delete(live_server):
+    _server, store, url = live_server
+    store.create("keep", "naive")
+    request = urllib.request.Request(
+        url + "/api/unknown",
+        data=json.dumps({"name": "keep"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="DELETE",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 404
+    assert store.exists("keep")
+    assert Client(url).delete("keep")["model"] == "keep:latest"
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

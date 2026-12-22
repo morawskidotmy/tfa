@@ -322,6 +322,10 @@ class TFAHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         if not self._allowed():
             return
+        path = urlparse(self.path).path
+        if path != "/api/delete":
+            self._error(f"unknown endpoint {path}", 404)
+            return
         try:
             body = self._body()
             name = body.get("name") or body.get("model")

@@ -364,6 +364,8 @@ class SARIMAEngine(ARIMAEngine):
         base = super()._sigma(horizon)
         if self.seasonality_ > 1 and self.seasonal_tail_.size and self.seasonal_sd_ > 0:
             steps = np.arange(1, horizon + 1)
-            seasonal = self.seasonal_sd_ * np.sqrt(np.ceil(steps / self.seasonality_))
+            seasonal = self.seasonal_sd_ * np.sqrt(
+                np.maximum(0.0, np.ceil(steps / self.seasonality_) - 1)
+            )
             return np.sqrt(base**2 + seasonal**2)
         return base

@@ -788,12 +788,6 @@ class Runtime:
         if horizon is not None:
             horizon = _validate_horizon(horizon)
         target = _canonical_targets(series, target)
-        for col in series.frame.columns:
-            if not np.all(np.isfinite(series.values(col))):
-                raise DataError(
-                    f"target {col!r} contains missing or non-finite values; "
-                    "choose a fill policy other than 'none'"
-                )
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
@@ -1008,18 +1002,6 @@ class Runtime:
             if not math.isfinite(float(holdout)) or float(holdout) < 0:
                 raise RuntimeError_("holdout must be a non-negative number")
         target = _canonical_targets(series, target)
-        check_target = (
-            _split_targets(str(target))[0]
-            if target is not None and str(target).lower() != "all"
-            else series.targets[0]
-        )
-        if check_target in series.frame.columns and not np.all(
-            np.isfinite(series.values(check_target))
-        ):
-            raise DataError(
-                f"target {check_target!r} contains missing or non-finite values; "
-                "choose a fill policy other than 'none'"
-            )
         manifest, pulled = self.resolve(model, auto_pull=True, params=params)
         ref = manifest["name"]
         targets = self._targets(series, target, manifest)
