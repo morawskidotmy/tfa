@@ -35,6 +35,7 @@ from .runtime import (
     Session,
     _clip_probability_forecast,
     _market_persist_options,
+    _payload_target,
     _persisted_source,
     _round,
     _timestamp,
@@ -500,16 +501,38 @@ class LiveRunner:
             "market_candidates": self.options.market_candidates,
         }
 
+        saved_freq = self.runtime._manifest_defaults(self.options.model).get("freq")
+        saved_freq_eligible = (
+            self.options.freq is None
+            and self.runtime._input_meta(source, "freq") is None
+            and saved_freq is not None
+        )
+
+        def finalize(series_data: SeriesData) -> SeriesData:
+            if saved_freq_eligible and series_data.freq is None and series_data.time_col is None:
+                series_data.freq = saved_freq
+                series_data.meta["freq"] = saved_freq
+            return series_data
+
         def load_with_retry(target_value: Any) -> SeriesData:
             try:
-                return load_data(source, target=target_value, **load_kwargs)
+                return finalize(load_data(source, target=target_value, **load_kwargs))
             except DataError as exc:
                 message = str(exc)
-                if time_column_hint and "time column" in message and "not found" in message:
+                if (
+                    time_column_hint
+                    and "time column" in message
+                    and any(
+                        token in message for token in ("not found", "not parseable", "is empty")
+                    )
+                ):
                     retry = {**load_kwargs, "time_column": None}
-                    return load_data(source, target=target_value, **retry)
+                    return finalize(load_data(source, target=target_value, **retry))
                 raise
 
+        payload_target = _payload_target(source)
+        if target is None and payload_target is not None:
+            target = payload_target
         series = None
         if target is None:
             hint = self.runtime._manifest_target_hint(self.options.model)
@@ -518,7 +541,9 @@ class LiveRunner:
                     series = load_with_retry(hint)
                 except DataError as exc:
                     message = str(exc)
-                    if "target column" not in message or "not found" not in message:
+                    if "target column" not in message or not any(
+                        token in message for token in ("not found", "is empty")
+                    ):
                         raise
         if series is None:
             series = load_with_retry(target)

@@ -334,6 +334,21 @@ def test_market_default_fill_is_ffill_and_used_by_resample():
     assert series.frame["price"].iloc[2] == pytest.approx(0.4)
 
 
+def test_records_payload_honors_target_metadata():
+    series = load_data(
+        {
+            "records": [
+                {"timestamp": "2024-01-01", "sales": 1.0, "orders": 10.0},
+                {"timestamp": "2024-01-02", "sales": 2.0, "orders": 20.0},
+                {"timestamp": "2024-01-03", "sales": 3.0, "orders": 30.0},
+            ],
+            "target": "orders",
+        }
+    )
+    assert series.targets == ["orders"]
+    assert series.values().tolist() == [10.0, 20.0, 30.0]
+
+
 def test_malformed_values_payload_raises_data_error():
     with pytest.raises(DataError, match="invalid values payload"):
         load_data({"values": {"a": [1, 2], "b": [3]}})

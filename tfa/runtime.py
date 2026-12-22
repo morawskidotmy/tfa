@@ -478,6 +478,7 @@ class Runtime:
             return {}
         data = manifest.get("data") or {}
         defaults = {
+            "target": data.get("target") or manifest.get("target"),
             "fill": data.get("fill") or manifest.get("fill"),
             "freq": data.get("freq") or manifest.get("freq"),
             "time_column": data.get("time_column") or manifest.get("time_column"),
@@ -491,7 +492,7 @@ class Runtime:
         value = wrapper_fields(data).get(key)
         if value is not None:
             return value
-        if any(name in data for name in ("values", "csv")):
+        if any(name in data for name in ("values", "csv", "records", "data")):
             return data.get(key)
         return None
 
@@ -507,8 +508,6 @@ class Runtime:
         defaults = self._manifest_defaults(model)
         if fill is None and self._input_meta(data, "fill") is None:
             fill = defaults.get("fill")
-        if freq is None and self._input_meta(data, "freq") is None:
-            freq = defaults.get("freq")
         if (
             time_column is None
             and self._input_meta(data, "time_column") is None
@@ -582,27 +581,51 @@ class Runtime:
             time_column=time_column,
         )
 
+        saved_freq = defaults.get("freq")
+        saved_freq_eligible = (
+            freq is None and self._input_meta(data, "freq") is None and saved_freq is not None
+        )
+
+        def finalize(series: SeriesData) -> SeriesData:
+            if saved_freq_eligible and series.freq is None and series.time_col is None:
+                series.freq = saved_freq
+                series.meta["freq"] = saved_freq
+            return series
+
         def load_with_retry(**kwargs: Any) -> SeriesData:
             try:
-                return load_data(data, fill=fill, freq=freq, time_column=time_column, **kwargs)
+                return finalize(
+                    load_data(data, fill=fill, freq=freq, time_column=time_column, **kwargs)
+                )
             except DataError as exc:
                 message = str(exc)
-                if time_column_hint and "time column" in message and "not found" in message:
-                    return load_data(data, fill=fill, freq=freq, time_column=None, **kwargs)
+                if (
+                    time_column_hint
+                    and "time column" in message
+                    and any(
+                        token in message for token in ("not found", "not parseable", "is empty")
+                    )
+                ):
+                    return finalize(
+                        load_data(data, fill=fill, freq=freq, time_column=None, **kwargs)
+                    )
                 raise
 
         explicit_market_series = _market_series_requested(data)
         data = self._with_manifest_market_options(data, model)
         payload_target = _payload_target(data)
         if target is not None or payload_target is not None or explicit_market_series:
-            return load_with_retry(target=target)
+            effective_target = target if target is not None else payload_target
+            return load_with_retry(target=effective_target)
         hint = self._manifest_target_hint(model)
         if hint:
             try:
                 return load_with_retry(target=hint)
             except DataError as exc:
                 message = str(exc)
-                if "target column" not in message or "not found" not in message:
+                if "target column" not in message or not any(
+                    token in message for token in ("not found", "is empty")
+                ):
                     raise
         return load_with_retry(target=None)
 
@@ -1216,7 +1239,8 @@ class Runtime:
 
         catalog_entry = self._lookup(manifest.get("catalog") or manifest.get("engine") or ref)
         is_adapter = catalog_entry is not None and catalog_entry.backend != "builtin"
-        season = int((params or {}).get("seasonality") or 0) or infer_seasonality(y)
+        season_params = {**(manifest.get("params") or {}), **(params or {})}
+        season = int(season_params.get("seasonality") or 0) or infer_seasonality(y)
 
         n = len(y)
         if holdout is None:

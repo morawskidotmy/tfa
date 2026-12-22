@@ -60,10 +60,25 @@ def _validate_manifest_fields(manifest: dict[str, Any], ref: str) -> None:
         not isinstance(manifest["name"], str) or not manifest["name"].strip()
     ):
         raise StoreError(f"corrupt manifest for {ref}: invalid name")
+    if "name" in manifest and manifest["name"].lower() != ref.lower():
+        raise StoreError(
+            f"corrupt manifest for {ref}: name {manifest['name']!r} does not match path"
+        )
     for key in ("params", "state", "data", "metrics"):
         if key in manifest and manifest[key] is not None and not isinstance(manifest[key], dict):
             raise StoreError(f"corrupt manifest for {ref}: {key} must be an object")
     for key in ("engine", "catalog", "state_file", "state_rev"):
+        if key in manifest and manifest[key] is not None and not isinstance(manifest[key], str):
+            raise StoreError(f"corrupt manifest for {ref}: {key} must be a string")
+    data = manifest.get("data")
+    if isinstance(data, dict):
+        for key in ("source", "target", "time_column", "freq", "fill"):
+            if key in data and data[key] is not None and not isinstance(data[key], str):
+                raise StoreError(f"corrupt manifest for {ref}: data.{key} must be a string")
+        options = data.get("market_options")
+        if options is not None and not isinstance(options, dict):
+            raise StoreError(f"corrupt manifest for {ref}: data.market_options must be an object")
+    for key in ("target", "freq", "fill"):
         if key in manifest and manifest[key] is not None and not isinstance(manifest[key], str):
             raise StoreError(f"corrupt manifest for {ref}: {key} must be a string")
 
@@ -214,8 +229,9 @@ class ModelStore:
                 continue
             if not isinstance(data, dict):
                 continue
+            candidate_ref = f"{'/'.join(relative.parts[:-1])}:{relative.parts[-1]}"
             try:
-                _validate_manifest_fields(data, str(data.get("name") or path.parent.name))
+                _validate_manifest_fields(data, candidate_ref)
             except StoreError:
                 continue
             if not data.get("name"):
@@ -232,7 +248,8 @@ class ModelStore:
         return manifests
 
     def read_manifest(self, ref: str) -> dict[str, Any]:
-        path = self.path_for(ref) / "manifest.json"
+        canonical = normalize_ref(ref)
+        path = self.path_for(canonical) / "manifest.json"
         if not path.is_file():
             raise ModelNotFound(f"model {ref!r} not found; run `tfa list` or `tfa pull {ref}`")
         try:
@@ -241,8 +258,8 @@ class ModelStore:
             raise StoreError(f"corrupt manifest for {ref}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise StoreError(f"corrupt manifest for {ref}: expected a JSON object")
-        _validate_manifest_fields(manifest, ref)
-        manifest.setdefault("name", normalize_ref(ref))
+        _validate_manifest_fields(manifest, canonical)
+        manifest.setdefault("name", canonical)
         manifest["_path"] = str(path.parent)
         manifest["size"] = self._dir_size(path.parent)
         return manifest

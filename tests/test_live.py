@@ -1045,6 +1045,29 @@ def test_live_update_rejects_non_finite_target_without_forecast(runtime, tmp_pat
     assert events[-1]["event"] == "stopped"
 
 
+def test_live_records_payload_honors_target(runtime):
+    payload = {
+        "records": [
+            {"timestamp": f"2024-02-{i:02d}", "sales": float(i), "orders": float(i * 10)}
+            for i in range(1, 13)
+        ],
+        "target": "orders",
+    }
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source=payload,
+        horizon=2,
+        interval=0.05,
+        retrain=False,
+        save=False,
+        duration=0.1,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "orders"
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

@@ -832,6 +832,24 @@ def test_data_less_forecast_uses_saved_target(live_server, tmp_path: Path):
     assert info["targets"] == ["orders"]
 
 
+def test_inspect_with_supplied_data_uses_saved_defaults(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "multi.csv"
+    path.write_text(
+        "date,sales,orders\n"
+        + "".join(f"2024-01-{i:02d},{100 + i},{10 + i * 2}\n" for i in range(1, 29)),
+        encoding="utf-8",
+    )
+    client = Client(url)
+    client.train("theta", str(path), target="orders", fill="ffill", horizon=2, save=True)
+    info = client.inspect(str(path), model="theta")
+    assert info["targets"] == ["orders"]
+    assert info["fill"] == "ffill"
+    overridden = client.inspect(str(path), model="theta", target="sales", fill="drop")
+    assert overridden["targets"] == ["sales"]
+    assert overridden["fill"] == "drop"
+
+
 def test_market_series_override_beats_saved_target(live_server, monkeypatch):
     from types import SimpleNamespace
 

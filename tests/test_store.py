@@ -207,6 +207,24 @@ def test_manifest_json_value_and_recursion_errors(store: ModelStore, monkeypatch
         store.read_manifest("theta")
 
 
+def test_manifest_name_mismatch_and_bad_data_metadata(store: ModelStore):
+    store.create("theta", "naive")
+    manifest = store.path_for("theta") / "manifest.json"
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    tampered = dict(raw, name="other:latest")
+    manifest.write_text(json.dumps(tampered), encoding="utf-8")
+    assert store.list() == []
+    assert store.find("theta") is None
+    with pytest.raises(StoreError, match="does not match"):
+        store.read_manifest("theta")
+
+    tampered = dict(raw, data={"fill": []})
+    manifest.write_text(json.dumps(tampered), encoding="utf-8")
+    assert store.list() == []
+    with pytest.raises(StoreError, match="data.fill"):
+        store.read_manifest("theta")
+
+
 def test_corrupt_weights_raise_store_error(store: ModelStore, seasonal_y: np.ndarray):
     engine = build_engine("theta", {"seasonality": 12}).fit(seasonal_y)
     store.create("theta", "theta", engine.params)

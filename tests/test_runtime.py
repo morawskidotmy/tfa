@@ -600,6 +600,81 @@ def test_alias_market_override_beats_persisted(runtime: Runtime, monkeypatch):
     assert calls and calls[-1]["candidates"] == 1
 
 
+def test_records_payload_target_and_manifest_retry_fallbacks(
+    runtime: Runtime, csv_path: Path, tmp_path: Path
+):
+    payload = {
+        "records": [
+            {"timestamp": f"2024-02-{i:02d}", "sales": float(i), "orders": float(i * 10)}
+            for i in range(1, 13)
+        ],
+        "target": "orders",
+    }
+    result = runtime.forecast("theta", payload, horizon=2, evaluate_=False)
+    assert result["target"] == "orders"
+
+    runtime.train("theta", csv_path, horizon=2, target="sales", save=True)
+    bad_time = tmp_path / "bad_time.csv"
+    hourly_stamps = pd.date_range("2024-03-01", periods=24, freq="h")
+    bad_time.write_text(
+        "date,timestamp,sales\n"
+        + "".join(
+            f"not-a-date,{stamp:%Y-%m-%d %H:%M:%S},{100 + i}\n"
+            for i, stamp in enumerate(hourly_stamps, start=1)
+        ),
+        encoding="utf-8",
+    )
+    recovered = runtime.forecast("theta", str(bad_time), horizon=2, evaluate_=False)
+    assert recovered["target"] == "sales"
+    assert recovered["freq"] == "h"
+
+    empty_target = tmp_path / "empty_target.csv"
+    empty_target.write_text(
+        "date,sales,orders\n" + "".join(f"2024-04-{i:02d},,{100 + i}\n" for i in range(1, 25)),
+        encoding="utf-8",
+    )
+    fallback = runtime.forecast("theta", str(empty_target), horizon=2, evaluate_=False)
+    assert fallback["target"] == "orders"
+
+
+def test_saved_freq_does_not_override_real_timestamps(runtime: Runtime, daily_csv: Path):
+    runtime.train("theta", daily_csv, horizon=2, save=True)
+    hourly = {
+        "values": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        "timestamps": [
+            "2024-05-01T00:00:00",
+            "2024-05-01T01:00:00",
+            "2024-05-01T02:00:00",
+            "2024-05-01T03:00:00",
+            "2024-05-01T04:00:00",
+            "2024-05-01T05:00:00",
+        ],
+    }
+    result = runtime.forecast("theta", hourly, horizon=2, evaluate_=False)
+    assert result["freq"] == "h"
+    assert "2024-05-01T06:00:00" in str(result["forecast"][0]["timestamp"])
+    plain = runtime.forecast(
+        "theta", {"values": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}, horizon=2, evaluate_=False
+    )
+    assert plain["freq"] == "D"
+
+
+def test_retrain_uses_manifest_seasonality(runtime: Runtime, csv_path: Path, monkeypatch):
+    import tfa.runtime as runtime_module
+
+    runtime.train("theta", csv_path, horizon=2, params={"seasonality": 12}, save=True)
+    seasons: list[int] = []
+    real_evaluate = runtime_module.evaluate
+
+    def spy(y_train, y_true, y_pred, seasonality=1):
+        seasons.append(int(seasonality))
+        return real_evaluate(y_train, y_true, y_pred, seasonality)
+
+    monkeypatch.setattr(runtime_module, "evaluate", spy)
+    runtime.train("theta", csv_path, horizon=2, holdout=12, save=False)
+    assert seasons and seasons[0] == 12
+
+
 def test_dict_payload_target_series_columns_are_data(runtime: Runtime):
     payload = {
         "date": [f"2024-02-{i:02d}" for i in range(1, 13)],
@@ -795,8 +870,8 @@ def test_saved_target_hint_fallback_only_for_missing_column(runtime: Runtime, cs
         "date,sales,orders\n" + "".join(f"2024-02-{i:02d},,{100 + i}\n" for i in range(1, 13)),
         encoding="utf-8",
     )
-    with pytest.raises(DataError, match="empty"):
-        runtime.forecast("theta", str(empty), horizon=2, evaluate_=False)
+    empty_result = runtime.forecast("theta", str(empty), horizon=2, evaluate_=False)
+    assert empty_result["target"] == "orders"
 
     missing = runtime.store.root.parent / "missing_target.csv"
     missing.write_text(

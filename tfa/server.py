@@ -634,13 +634,17 @@ class TFAHandler(BaseHTTPRequestHandler):
     def _inspect(self, body: dict[str, Any]) -> dict[str, Any]:
         data = self._data(body)
         defaults: dict[str, Any] = {}
+        model = body.get("model") or body.get("name")
         if data is None:
-            model = body.get("model") or body.get("name")
             if not model:
                 raise ValueError("inspect needs `data`/`source`/`values` or a trained `model`")
             if not isinstance(model, str):
                 raise ValueError("model must be a string")
             data, defaults = self._manifest_source(model, body)
+        elif model is not None:
+            if not isinstance(model, str):
+                raise ValueError("model must be a string")
+            defaults = self.runtime._manifest_defaults(model)
         if body.get("target") is not None:
             target = body.get("target")
         elif body.get("market_series") is not None:

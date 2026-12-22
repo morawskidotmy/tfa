@@ -1083,7 +1083,9 @@ def load_data(
             if market_options.get(key) is None:
                 market_options[key] = value
         metadata_source = wrapper_fields(source)
-    elif isinstance(source, dict) and any(key in source for key in ("values", "csv")):
+    elif isinstance(source, dict) and any(
+        key in source for key in ("values", "csv", "records", "data")
+    ):
         metadata_source = source
     effective_market_options = {
         key: value for key, value in market_options.items() if value is not None
