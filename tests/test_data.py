@@ -322,6 +322,26 @@ def test_wrapper_predicate_and_table_payload_columns(tmp_path: Path):
     assert source_target.n == 3
 
 
+def test_market_default_fill_is_ffill_and_used_by_resample():
+    index = pd.date_range("2026-01-01", periods=3, freq="D")
+    frame = pd.DataFrame({"price": [0.2, 0.4, 0.6]}, index=index)
+    frame.attrs["market"] = {"provider": "kalshi", "title": "Test", "series_kind": "price"}
+    frame.attrs["target"] = "price"
+    series = load_data(frame, freq="12h", resample=True)
+    assert series.meta["fill"] == "ffill"
+    assert series.frame["price"].iloc[0] == pytest.approx(0.2)
+    assert series.frame["price"].iloc[1] == pytest.approx(0.2)
+    assert series.frame["price"].iloc[2] == pytest.approx(0.4)
+
+
+def test_deep_payload_nesting_is_clean_error():
+    payload: object = {"values": [1.0, 2.0, 3.0]}
+    for _ in range(25):
+        payload = {"data": payload}
+    with pytest.raises(DataError, match="too deep"):
+        load_data(payload)
+
+
 def test_wrapper_and_payload_fill_options(tmp_path: Path):
     path = tmp_path / "missing.csv"
     path.write_text(

@@ -401,7 +401,7 @@ def cmd_create(args, client: Client | None, runtime: Runtime | None) -> int:
         result = runtime.create(
             args.name,
             text,
-            data=args.data,
+            data=_client_source(args.data),
             target=args.target,
             horizon=args.horizon,
             params=params or None,

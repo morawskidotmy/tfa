@@ -750,6 +750,16 @@ def test_force_create_backup_failure_preserves_old_model(
     assert weights.read_bytes() == original
 
 
+def test_market_training_persists_effective_ffill(runtime: Runtime):
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame({"price": np.linspace(0.2, 0.4, 12)}, index=index)
+    frame.attrs["market"] = {"provider": "kalshi", "title": "Test", "series_kind": "price"}
+    frame.attrs["target"] = "price"
+    runtime.train("theta", frame, horizon=2, save=True)
+    manifest = runtime.store.read_manifest("theta")
+    assert manifest["data"]["fill"] == "ffill"
+
+
 def test_perpetual_market_prices_are_not_clipped(runtime: Runtime):
     index = pd.date_range("2026-01-01", periods=12, freq="D")
     values = np.linspace(3.60, 3.75, 12)

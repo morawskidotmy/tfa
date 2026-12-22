@@ -120,15 +120,16 @@ def _params_field(body: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _check_json_finite(value: Any) -> None:
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("non-finite number in JSON body")
-    elif isinstance(value, dict):
-        for item in value.values():
-            _check_json_finite(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_json_finite(item)
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError("non-finite number in JSON body")
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _watch_disconnect(sock: socket.socket, runner: LiveRunner) -> None:
@@ -250,7 +251,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError(f"invalid JSON body: {exc}") from exc
         if payload is None:
             return {}
@@ -676,6 +677,7 @@ class TFAHandler(BaseHTTPRequestHandler):
         defaults: dict[str, Any] = {}
         if source is None:
             source, defaults = self._manifest_source(model, body)
+        self._validate_source_path(source)
 
         def option(key: str, default: Any) -> Any:
             value = body.get(key)

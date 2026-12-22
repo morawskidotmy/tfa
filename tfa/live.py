@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from . import markets
-from .data import DataError, SeriesData, load_data
+from .data import DataError, SeriesData, load_data, unwrap_source
 from .runtime import (
     MAX_EPOCHS,
     Runtime,
@@ -133,11 +133,48 @@ class LiveOptions:
             raise ValueError("fill must be one of: interpolate, ffill, drop, zero, none")
         if self.emit not in {"change", "always"}:
             raise ValueError("emit must be 'change' or 'always'")
+        if self.target is not None and not isinstance(self.target, str):
+            raise ValueError("target must be a string")
         if self.market_series is not None:
             series = str(self.market_series).lower()
             if series not in {"price", "volume", "open_interest"}:
                 raise ValueError("market_series must be one of: price, volume, open_interest")
             self.market_series = series
+        if self.market_limit is not None:
+            self.market_limit = _live_int(self.market_limit, "market_limit", minimum=1)
+            if self.market_limit > 5000:
+                raise ValueError("market_limit must be <= 5000")
+        if self.market_candidates is not None:
+            value = self.market_candidates
+            if isinstance(value, bool):
+                raise ValueError("market_candidates must be an integer or 'all'")
+            if isinstance(value, str):
+                text = value.strip().lower()
+                if text in {"all", "every", "*", "0"}:
+                    self.market_candidates = "all"
+                else:
+                    try:
+                        number = int(text)
+                    except ValueError as exc:
+                        raise ValueError("market_candidates must be an integer or 'all'") from exc
+                    if number < 1:
+                        raise ValueError("market_candidates must be >= 1")
+                    self.market_candidates = number
+            elif isinstance(value, int):
+                if value < 1:
+                    raise ValueError("market_candidates must be >= 1")
+            else:
+                raise ValueError("market_candidates must be an integer or 'all'")
+        if self.market_interval is not None:
+            if isinstance(self.market_interval, bool):
+                raise ValueError("market_interval must be auto, 1m, 1h or 1d")
+            if isinstance(self.market_interval, int):
+                if self.market_interval <= 0:
+                    raise ValueError("market_interval must be positive")
+            elif str(self.market_interval).strip().lower() not in {"auto", "1m", "1h", "1d"}:
+                raise ValueError("market_interval must be auto, 1m, 1h or 1d")
+        if self.market_outcome is not None and not isinstance(self.market_outcome, str):
+            raise ValueError("market_outcome must be a string")
 
 
 class FeedbackTracker:
@@ -327,9 +364,8 @@ def _signature(frame: pd.DataFrame) -> str:
 
 
 def _is_market_source(source: Any) -> bool:
-    if isinstance(source, dict):
-        source = source.get("source")
-    return isinstance(source, str) and markets.is_market_url(source)
+    leaf = unwrap_source(source)
+    return isinstance(leaf, str) and markets.is_market_url(leaf)
 
 
 def _market_url_kind(source: Any) -> str | None:
@@ -589,12 +625,12 @@ class LiveRunner:
                         "freq": self._series.freq,
                         "target": self._target,
                         "time_column": self.options.time_column or self._series.time_col,
-                        "fill": self.options.fill
-                        or (
+                        "fill": (
                             self._series.meta.get("fill")
                             if isinstance(self._series.meta, dict)
                             else None
                         )
+                        or self.options.fill
                         or "interpolate",
                         "market_options": _market_persist_options(self._series),
                     },

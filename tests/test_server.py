@@ -1028,6 +1028,105 @@ def test_server_rejects_stdin_and_directory_sources(live_server, tmp_path: Path)
         assert exc.value.code == 400, (endpoint, payload, exc.value.code)
 
 
+def test_client_payload_dicts_and_explicit_kwargs(live_server):
+    _server, _store, url = live_server
+    client = Client(url)
+    records = client.forecast(
+        "naive",
+        {
+            "records": [
+                {"timestamp": "2024-01-01", "y": 1.0},
+                {"timestamp": "2024-01-02", "y": 2.0},
+                {"timestamp": "2024-01-03", "y": 3.0},
+                {"timestamp": "2024-01-04", "y": 4.0},
+            ]
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert records["target"] == "y"
+    table = client.forecast(
+        "naive",
+        {
+            "date": ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"],
+            "y": [1.0, 2.0, 3.0, 4.0],
+        },
+        horizon=2,
+        evaluate=False,
+    )
+    assert table["target"] == "y"
+    explicit = client.forecast(
+        "theta",
+        {
+            "values": {
+                "sales": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                "orders": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+            },
+            "timestamps": [f"2024-02-{i:02d}" for i in range(1, 9)],
+            "target": "sales",
+        },
+        target="orders",
+        horizon=2,
+        evaluate=False,
+    )
+    assert explicit["target"] == "orders"
+
+
+def test_live_api_validates_before_headers(live_server, tmp_path: Path):
+    _server, _store, url = live_server
+    path = tmp_path / "live.csv"
+    path.write_text(
+        "timestamp,sales\n" + "".join(f"2026-01-01 {i:02d}:00:00,{100 + i}\n" for i in range(24)),
+        encoding="utf-8",
+    )
+    cases = [
+        {"model": "naive", "source": str(tmp_path)},
+        {"model": "naive", "source": str(path), "market_limit": "abc"},
+        {"model": "naive", "source": str(path), "market_candidates": "bad"},
+        {"model": "naive", "source": str(path), "target": ["sales"]},
+        {"model": "naive", "source": str(path), "market_interval": "2h"},
+        {"model": "naive", "source": str(path), "market_outcome": 5},
+    ]
+    for payload in cases:
+        request = urllib.request.Request(
+            url + "/api/live",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 400, (payload, exc.value.code)
+
+
+def test_deep_payload_rejected(live_server):
+    _server, _store, url = live_server
+    deep: object = {"values": [1, 2, 3, 4]}
+    for _ in range(30):
+        deep = {"data": deep}
+    payload = {"model": "naive", "data": deep}
+    request = urllib.request.Request(
+        url + "/api/forecast",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 400
+
+    raw = b'{"model":"naive","values":' + b"[" * 1500 + b"1" + b"]" * 1500 + b"}"
+    request = urllib.request.Request(
+        url + "/api/forecast",
+        data=raw,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=5)
+    assert exc.value.code == 400
+
+
 def test_duplicate_server_create(live_server):
     _server, store, url = live_server
     store.create("dupe", "theta")

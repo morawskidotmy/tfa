@@ -958,6 +958,57 @@ def test_feedback_tracker_per_step_is_bounded():
     assert metrics["per_step"]["1"]["n"] == 120
 
 
+def test_live_nested_market_wrapper_keeps_candidates(runtime, monkeypatch):
+    import tfa.live as live_module
+
+    index = pd.date_range("2026-01-01", periods=12, freq="D")
+    frame = pd.DataFrame(
+        {
+            "Alexandria Ocasio-Cortez": np.linspace(0.18, 0.008, 12),
+            "Jon Ossoff": np.linspace(0.15, 0.23, 12),
+            "Gavin Newsom": np.linspace(0.2, 0.12, 12),
+        },
+        index=index,
+    )
+    series = SeriesData(
+        frame=frame,
+        targets=list(frame.columns),
+        freq="D",
+        source="kalshi-event",
+        meta={
+            "market": {
+                "provider": "kalshi",
+                "multi_series": True,
+                "series_kind": "candidate_probability",
+            }
+        },
+    )
+    seen_targets: list[object] = []
+
+    def fake_load(source, **kwargs):
+        seen_targets.append(kwargs.get("target"))
+        return series
+
+    monkeypatch.setattr(live_module, "load_data", fake_load)
+    url = "https://kalshi.com/markets/kxpresnomd/democratic-primary-winner/kxpresnomd-28"
+    events: list[dict] = []
+    options = LiveOptions(
+        model="naive",
+        source={"source": {"source": url}},
+        target="Jon Ossoff",
+        interval=0.05,
+        horizon=2,
+        retrain=False,
+        save=False,
+        duration=0.12,
+    )
+    LiveRunner(runtime, options).run(events.append)
+    assert seen_targets and all(target == "all" for target in seen_targets)
+    initial = next(event for event in events if event.get("reason") == "initial")
+    assert initial["target"] == "Jon Ossoff"
+    assert len(initial["market_items"]) == 3
+
+
 def test_live_runner_invalid_source(runtime, tmp_path: Path):
     options = LiveOptions(
         model="naive",

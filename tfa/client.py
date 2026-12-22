@@ -168,38 +168,76 @@ class Client:
             options["history"] = options.pop("include_history")
         return options
 
+    _API_DATA_KEYS = {
+        "data",
+        "source",
+        "csv",
+        "values",
+        "timestamps",
+        "target",
+        "time_column",
+        "freq",
+        "fill",
+        "params",
+        "horizon",
+        "fit",
+        "evaluate",
+        "evaluate_",
+        "save",
+        "include_history",
+        "history",
+        "holdout",
+        "epochs",
+        "lr",
+        "from_scratch",
+        "interval",
+        "retrain",
+        "retrain_interval",
+        "emit",
+        "max_updates",
+        "duration",
+        "fit_initial",
+        "base_dir",
+        "force",
+        "train",
+        "market_series",
+        "market_limit",
+        "market_start",
+        "market_end",
+        "market_interval",
+        "market_outcome",
+        "market_candidates",
+        "model",
+        "name",
+    }
+
+    @classmethod
+    def _merge_data(
+        cls, body: dict[str, Any], data: Any, *, source_key: str = "data"
+    ) -> dict[str, Any]:
+        if data is None:
+            return body
+        if isinstance(data, dict):
+            if data and set(data).issubset(cls._API_DATA_KEYS):
+                return {**data, **body}
+            return {**body, "data": data}
+        return {**body, source_key: data}
+
     def forecast(self, model: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:
         body = {"model": model, **self._normalize_options(kwargs)}
-        if data is not None:
-            if isinstance(data, dict):
-                body.update(data)
-            else:
-                body["data"] = data
+        body = self._merge_data(body, data)
         return self._request("POST", "/api/forecast", body)
 
     def train(self, model: str, data: Any = None, **kwargs: Any) -> dict[str, Any]:
         body = {"model": model, **self._normalize_options(kwargs)}
-        if data is not None:
-            if isinstance(data, dict):
-                body.update(data)
-            else:
-                body["data"] = data
+        body = self._merge_data(body, data)
         return self._request("POST", "/api/train", body)
 
     def inspect(self, data: Any = None, **kwargs: Any) -> dict[str, Any]:
-        body = dict(kwargs)
-        if data is not None:
-            if isinstance(data, dict):
-                body.update(data)
-            else:
-                body["data"] = data
+        body = self._merge_data(dict(kwargs), data)
         return self._request("POST", "/api/inspect", body)
 
     def live(self, model: str, data: Any = None, **kwargs: Any) -> Iterator[dict[str, Any]]:
         body = {"model": model, **kwargs}
-        if data is not None:
-            if isinstance(data, dict):
-                body.update(data)
-            else:
-                body["source"] = data
+        body = self._merge_data(body, data, source_key="source")
         yield from self._stream("/api/live", body, timeout=86400, raise_on_error=False)

@@ -1035,8 +1035,10 @@ class Runtime:
                             "freq": series.freq,
                             "target": column,
                             "time_column": series.time_col,
-                            "fill": fill
-                            or (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+                            "fill": (
+                                series.meta.get("fill") if isinstance(series.meta, dict) else None
+                            )
+                            or fill
                             or "interpolate",
                             "market_options": _market_persist_options(series),
                         },
@@ -1214,8 +1216,8 @@ class Runtime:
             "freq": series.freq,
             "target": column,
             "time_column": series.time_col,
-            "fill": fill
-            or (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+            "fill": (series.meta.get("fill") if isinstance(series.meta, dict) else None)
+            or fill
             or "interpolate",
             "market_options": _market_persist_options(series),
         }

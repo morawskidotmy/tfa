@@ -331,6 +331,38 @@ def test_manifest_market_options_and_cli_override(monkeypatch, capsys):
     assert calls[-1]["candidates"] == "all"
 
 
+def test_create_local_data_path_resolves_from_cwd(tmp_path: Path, monkeypatch, capsys):
+    data = tmp_path / "data.csv"
+    data.write_text(
+        "date,y\n" + "".join(f"2024-01-{i:02d},{i}\n" for i in range(1, 16)),
+        encoding="utf-8",
+    )
+    subdir = tmp_path / "recipes"
+    subdir.mkdir()
+    recipe = subdir / "recipe.Modelfile"
+    recipe.write_text("FROM theta\nTARGET y\nHORIZON 2\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert (
+        main(
+            [
+                "create",
+                "recipe",
+                "-f",
+                "recipes/recipe.Modelfile",
+                "-d",
+                "data.csv",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert main(["show", "recipe", "--json"]) == 0
+    shown = _json(capsys)
+    assert shown["manifest"]["data"]["source"] == str(data.resolve())
+    assert shown["manifest"]["target"] == "y"
+
+
 def test_remote_cli_resolves_local_data_paths(tmp_path: Path, monkeypatch, capsys):
     from tfa.cli import _client_source
 

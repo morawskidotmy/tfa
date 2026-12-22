@@ -405,7 +405,12 @@ def _read_jsonl_text(text: str) -> pd.DataFrame:
     return _payload_frame(records)
 
 
-def _payload_frame(payload: Any) -> pd.DataFrame:
+MAX_PAYLOAD_DEPTH = 20
+
+
+def _payload_frame(payload: Any, _depth: int = 0) -> pd.DataFrame:
+    if _depth > MAX_PAYLOAD_DEPTH:
+        raise DataError("nested payload is too deep")
     if isinstance(payload, pd.DataFrame):
         return payload.copy()
     if isinstance(payload, pd.Series):
@@ -418,7 +423,7 @@ def _payload_frame(payload: Any) -> pd.DataFrame:
         if "records" in payload and isinstance(payload["records"], list):
             return pd.DataFrame(payload["records"])
         if "data" in payload and "values" not in payload:
-            return _payload_frame(payload["data"])
+            return _payload_frame(payload["data"], _depth + 1)
         if "values" in payload:
             values = payload["values"]
             timestamps = payload.get("timestamps")
@@ -865,18 +870,18 @@ def _normalize(
     if resample and isinstance(values.index, pd.DatetimeIndex) and normalized:
         try:
             resampled = values.resample(normalized).mean()
-            if fill == "drop":
+            if effective_fill == "drop":
                 resampled = resampled.dropna()
-            elif fill == "zero":
+            elif effective_fill == "zero":
                 resampled = resampled.fillna(0.0)
-            elif fill == "ffill":
+            elif effective_fill == "ffill":
                 resampled = resampled.ffill()
-            elif fill == "none":
+            elif effective_fill == "none":
                 if resampled.isna().any().any():
                     warnings.append("resampled series keeps missing values (fill='none')")
             else:
                 resampled = resampled.interpolate(method="time", limit_direction="forward")
-            if fill in {"ffill", "interpolate"}:
+            if effective_fill in {"ffill", "interpolate"}:
                 empty_rows = resampled.isna().any(axis=1)
                 if empty_rows.any():
                     dropped = int(empty_rows.sum())
@@ -911,7 +916,7 @@ def _normalize(
         "time_column": time_col,
         "freq": normalized,
         "source_type": source_type,
-        "fill": fill,
+        "fill": effective_fill,
     }
     if market_meta:
         meta["market"] = market_meta
